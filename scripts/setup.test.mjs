@@ -15,7 +15,16 @@ try {
   const keyPath = join(tmp, "key.json");
   writeFileSync(configPath, JSON.stringify({ project: "existing-project", location: "eu" }));
   writeFileSync(keyPath, JSON.stringify({ type: "service_account", client_email: "test@example.iam.gserviceaccount.com", private_key: "test-only-not-a-real-key" }));
-  const { default: extension } = await import("../extensions/gcp-agent-platform/index.ts");
+  const {
+    default: extension,
+    buildAnthropicLabelHeaders,
+    buildObservabilityHeaders,
+    encodeVertexBillingLabelsHeader,
+    normalizeBillingLabels,
+    normalizeObservabilityLabels,
+    parseSetupArgs,
+  } = await import("../extensions/gcp-agent-platform/index.ts");
+  const { createVertexClientOpts } = await import("../extensions/gcp-agent-platform/anthropic.ts");
   const commands = new Map();
   extension({ registerCommand: (name, command) => commands.set(name, command), registerProvider() {}, on() {} });
   let prompts = [];
@@ -70,7 +79,61 @@ try {
     await run("", 1, title);
     assert.equal(readFileSync(configPath, "utf8"), beforeCancel, `Cancel at ${title} must not save changes`);
   }
-  console.log("setup regression ok: auth → project → location for all modes; Enter keeps defaults; explicit project replaces default; Escape cancels");
+
+  // Vertex billing & observability label normalization, header encoding, and CLI flags
+  assert.deepEqual(
+    normalizeBillingLabels({ App: "Pi", component: "ctd-7f93b12a", "1bad": "x", bad: "has space" }),
+    { app: "pi", component: "ctd-7f93b12a" },
+  );
+  assert.deepEqual(
+    normalizeObservabilityLabels({ "CTD-User": "ctd-7f93b12a", bad: "line1\nline2", empty: "" }),
+    { "ctd-user": "ctd-7f93b12a" },
+  );
+  const encoded = encodeVertexBillingLabelsHeader({ app: "pi", component: "ctd-7f93b12a" });
+  assert.equal(
+    Buffer.from(encoded, "base64").toString("utf8"),
+    JSON.stringify({ app: "pi", component: "ctd-7f93b12a" }),
+  );
+  const anthHeaders = buildAnthropicLabelHeaders(
+    { app: "pi", component: "ctd-7f93b12a" },
+    { "ctd-user": "ctd-7f93b12a" },
+  );
+  assert.deepEqual(anthHeaders, {
+    "x-goog-agent-platform-observability-label-ctd-user": "ctd-7f93b12a",
+    "X-Vertex-AI-Labels": encoded,
+  });
+  assert.deepEqual(buildObservabilityHeaders({ "ctd-user": "ctd-7f93b12a" }), {
+    "x-goog-agent-platform-observability-label-ctd-user": "ctd-7f93b12a",
+  });
+  const clientOpts = createVertexClientOpts("p", "eu", true, anthHeaders);
+  assert.deepEqual(clientOpts.defaultHeaders, anthHeaders);
+
+  const cliParsed = parseSetupArgs(
+    "proj eu --billing-label app=pi --billing-label component=ctd-7f93b12a --observability-label ctd-user=ctd-7f93b12a",
+  );
+  assert.deepEqual(cliParsed.billingLabels, { app: "pi", component: "ctd-7f93b12a" });
+  assert.deepEqual(cliParsed.observabilityLabels, { "ctd-user": "ctd-7f93b12a" });
+  const cleared = parseSetupArgs("proj eu --clear-labels");
+  assert.deepEqual(cleared.billingLabels, {});
+  assert.deepEqual(cleared.observabilityLabels, {});
+
+  await commands.get("setup-gemini-vertexai").handler(
+    "replacement-project eu --billing-label app=pi --billing-label component=ctd-7f93b12a --observability-label ctd-user=ctd-7f93b12a",
+    { hasUI: false, ui: { notify() {}, setStatus() {} } },
+  );
+  saved = JSON.parse(readFileSync(configPath, "utf8"));
+  assert.deepEqual(saved.billingLabels, { app: "pi", component: "ctd-7f93b12a" });
+  assert.deepEqual(saved.observabilityLabels, { "ctd-user": "ctd-7f93b12a" });
+
+  await commands.get("setup-gemini-vertexai").handler(
+    "replacement-project eu --clear-labels",
+    { hasUI: false, ui: { notify() {}, setStatus() {} } },
+  );
+  saved = JSON.parse(readFileSync(configPath, "utf8"));
+  assert.equal(saved.billingLabels, undefined);
+  assert.equal(saved.observabilityLabels, undefined);
+
+  console.log("setup regression ok: auth → project → location for all modes; Enter keeps defaults; explicit project replaces default; Escape cancels; labels verified");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

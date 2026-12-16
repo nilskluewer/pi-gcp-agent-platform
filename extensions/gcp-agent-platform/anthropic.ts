@@ -105,6 +105,7 @@ export function registerAnthropicVertexProvider(
   baseUrl: string,
   anthropicCacheTtl: AnthropicCacheTtl = "5m",
   resolveCredentialsFile?: () => string,
+  defaultRequestHeaders?: Record<string, string>,
 ): void {
   sharedClient.clear();
 
@@ -123,6 +124,10 @@ export function registerAnthropicVertexProvider(
   const models = getAnthropicVertexModels(anthropicCacheTtl);
   if (models.length === 0) return;
 
+  const hasDefaultHeaders =
+    defaultRequestHeaders !== undefined &&
+    Object.keys(defaultRequestHeaders).length > 0;
+
   pi.registerProvider("anthropic-vertex", {
     baseUrl,
     apiKey: "$GOOGLE_CLOUD_PROJECT",
@@ -138,12 +143,23 @@ export function registerAnthropicVertexProvider(
         : process.env.GOOGLE_APPLICATION_CREDENTIALS;
       const modelCompat = model.compat as AnthropicMessagesCompat | undefined;
       const isAdaptive = modelCompat?.forceAdaptiveThinking === true;
+      const hasOptionsHeaders =
+        options?.headers !== undefined &&
+        Object.keys(options.headers).length > 0;
+      const mergedHeaders: ProviderHeaders | undefined =
+        hasDefaultHeaders || hasOptionsHeaders
+          ? {
+              ...defaultRequestHeaders,
+              ...options?.headers,
+            }
+          : undefined;
       const client = createVertexClient(
         project,
         region,
         isAdaptive,
-        options?.headers,
+        mergedHeaders,
         keyFilename,
+        !hasOptionsHeaders,
       );
       const anthropicOptions = mapStreamToAnthropicOptions(
         client,
@@ -343,8 +359,11 @@ function createVertexClient(
   isAdaptive: boolean,
   requestHeaders?: ProviderHeaders,
   keyFilename?: string,
+  cacheable: boolean = true,
 ): AnthropicVertex {
-  if (requestHeaders && Object.keys(requestHeaders).length > 0) {
+  const hasHeaders =
+    requestHeaders !== undefined && Object.keys(requestHeaders).length > 0;
+  if (hasHeaders && !cacheable) {
     return new AnthropicVertex(
       createVertexClientOpts(
         project,
@@ -356,7 +375,12 @@ function createVertexClient(
     );
   }
 
-  const profileKey = `${isAdaptive ? "adaptive" : "legacy"}:${keyFilename ?? ""}`;
+  const headerKey = hasHeaders
+    ? JSON.stringify(
+        Object.entries(requestHeaders).sort(([a], [b]) => a.localeCompare(b)),
+      )
+    : "";
+  const profileKey = `${isAdaptive ? "adaptive" : "legacy"}:${keyFilename ?? ""}:${headerKey}`;
   let client = sharedClient.get(profileKey);
   if (!client) {
     client = new AnthropicVertex(
@@ -364,7 +388,7 @@ function createVertexClient(
         project,
         region,
         isAdaptive,
-        undefined,
+        hasHeaders ? requestHeaders : undefined,
         keyFilename,
       ),
     );

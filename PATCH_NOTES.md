@@ -1,5 +1,14 @@
 # Patch notes
 
+## 0.5.0
+
+### Custom Vertex AI metadata labels
+
+- Added optional `billingLabels` and `observabilityLabels` configuration in `~/.pi/agent/gcp-agent-platform.json` and via `/setup-gemini-vertexai` flags (`--billing-label key=value`, `--observability-label key=value`, `--clear-labels`).
+- `billingLabels` are forwarded to Cloud Billing (pay-as-you-go) via `config.labels` on Gemini (`google-vertex`) and base64-encoded `X-Vertex-AI-Labels` on Claude (`anthropic-vertex`).
+- `observabilityLabels` are sent as `x-goog-agent-platform-observability-label-<key>: <value>` headers on both Gemini and Claude for `aiplatform.googleapis.com/inference_request` logs.
+- Cached `AnthropicVertex` clients by static label headers so GoogleAuth tokens stay reused across turns.
+
 ## 0.4.2
 
 - Updated the package description and README for the Gemini platform name, while keeping Gemini Enterprise Agent Platform and Vertex AI searchable. The install name and providers are unchanged.

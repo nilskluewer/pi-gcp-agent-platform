@@ -162,9 +162,24 @@ Gemini models on Vertex AI use **Implicit Context Caching**:
   "serviceAccountKeyPath": "~/.config/gcp-agent/source-key.json",
   "impersonateServiceAccount": "vertex-agent@my-gcp-project.iam.gserviceaccount.com",
   "anthropicCacheTtl": "1h",
-  "geminiCacheTtlSeconds": 300
+  "geminiCacheTtlSeconds": 300,
+  "billingLabels": {
+    "app": "pi",
+    "component": "team-analytics"
+  },
+  "observabilityLabels": {
+    "ctd-user": "ctd-7f93b12a0001"
+  }
 }
 ```
+
+## Custom Metadata Labels (Billing & Inference Logs)
+
+You can attach Google Cloud Vertex AI custom labels to every Gemini and Claude request via `~/.pi/agent/gcp-agent-platform.json` or CLI flags on `/setup-gemini-vertexai`:
+
+- **`billingLabels`** (`--billing-label key=value`): forwarded to Cloud Billing (pay-as-you-go) via `config.labels` on Gemini and base64-encoded `X-Vertex-AI-Labels` header on Claude (`rawPredict` / `streamRawPredict`). Keys and values follow Google's lowercase `[a-z0-9_-]` rules (no PII).
+- **`observabilityLabels`** (`--observability-label key=value`): sent as `x-goog-agent-platform-observability-label-<key>: <value>` headers on both Gemini and Claude so requests appear in `aiplatform.googleapis.com/inference_request` logs under `jsonPayload.httpHeaders`.
+- Use `--clear-labels` with `/setup-gemini-vertexai` to remove saved labels.
 
 ## Endpoints and Model Availability
 

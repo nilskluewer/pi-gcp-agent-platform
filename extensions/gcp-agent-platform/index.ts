@@ -57,6 +57,8 @@ export type VertexSetupConfig = {
   impersonateServiceAccount?: string;
   anthropicCacheTtl?: AnthropicCacheTtl;
   geminiCacheTtlSeconds?: number;
+  billingLabels?: Record<string, string>;
+  observabilityLabels?: Record<string, string>;
 };
 
 export type ResolvedVertexConfig = {
@@ -67,6 +69,8 @@ export type ResolvedVertexConfig = {
   impersonateServiceAccount?: string;
   anthropicCacheTtl: AnthropicCacheTtl;
   geminiCacheTtlSeconds: number;
+  billingLabels: Record<string, string>;
+  observabilityLabels: Record<string, string>;
 };
 
 export const GEMINI_CACHE_MODELS = new Set([
@@ -95,6 +99,13 @@ const DEFAULT_GEMINI_CACHE_TTL_SECONDS = 300;
 const EXTENSION_ID = "gcp-agent-platform";
 const SA_EMAIL_PATTERN =
   /^[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com$/i;
+const OBSERVABILITY_HEADER_PREFIX =
+  "x-goog-agent-platform-observability-label-";
+const BILLING_LABEL_KEY_PATTERN = /^[a-z][a-z0-9_-]{0,62}$/;
+const BILLING_LABEL_VALUE_PATTERN = /^[a-z0-9_-]{0,63}$/;
+const OBSERVABILITY_LABEL_KEY_PATTERN = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+const MAX_VERTEX_LABELS = 32;
+const MAX_OBSERVABILITY_VALUE_BYTES = 1024;
 
 const INITIAL_ENV = {
   GOOGLE_CLOUD_PROJECT: process.env.GOOGLE_CLOUD_PROJECT,
@@ -138,6 +149,83 @@ export function expandPath(filePath: string): string {
 
 export function isValidServiceAccountEmail(email: string): boolean {
   return SA_EMAIL_PATTERN.test(email.trim());
+}
+
+export function normalizeBillingLabels(
+  raw: Record<string, unknown> | undefined,
+): Record<string, string> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const result: Record<string, string> = {};
+  for (const [rawKey, rawValue] of Object.entries(raw)) {
+    if (Object.keys(result).length >= MAX_VERTEX_LABELS) break;
+    const key = rawKey.trim().toLowerCase();
+    const value = typeof rawValue === "string" ? rawValue.trim().toLowerCase() : "";
+    if (
+      !BILLING_LABEL_KEY_PATTERN.test(key) ||
+      !BILLING_LABEL_VALUE_PATTERN.test(value)
+    ) {
+      console.warn(
+        `[pi-gcp-agent-platform] ignoring invalid Vertex billing label "${rawKey}"`,
+      );
+      continue;
+    }
+    result[key] = value;
+  }
+  return result;
+}
+
+export function normalizeObservabilityLabels(
+  raw: Record<string, unknown> | undefined,
+): Record<string, string> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const result: Record<string, string> = {};
+  for (const [rawKey, rawValue] of Object.entries(raw)) {
+    if (Object.keys(result).length >= MAX_VERTEX_LABELS) break;
+    const key = rawKey.trim().toLowerCase();
+    const value = typeof rawValue === "string" ? rawValue.trim() : "";
+    if (
+      !OBSERVABILITY_LABEL_KEY_PATTERN.test(key) ||
+      !value ||
+      /[\r\n]/.test(value) ||
+      Buffer.byteLength(value, "utf8") > MAX_OBSERVABILITY_VALUE_BYTES
+    ) {
+      console.warn(
+        `[pi-gcp-agent-platform] ignoring invalid Vertex observability label "${rawKey}"`,
+      );
+      continue;
+    }
+    result[key] = value;
+  }
+  return result;
+}
+
+export function buildObservabilityHeaders(
+  observabilityLabels: Record<string, string>,
+): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const [key, value] of Object.entries(observabilityLabels)) {
+    headers[`${OBSERVABILITY_HEADER_PREFIX}${key}`] = value;
+  }
+  return headers;
+}
+
+export function encodeVertexBillingLabelsHeader(
+  billingLabels: Record<string, string>,
+): string | undefined {
+  if (Object.keys(billingLabels).length === 0) return undefined;
+  return Buffer.from(JSON.stringify(billingLabels), "utf8").toString("base64");
+}
+
+export function buildAnthropicLabelHeaders(
+  billingLabels: Record<string, string>,
+  observabilityLabels: Record<string, string>,
+): Record<string, string> {
+  const headers = buildObservabilityHeaders(observabilityLabels);
+  const encodedBilling = encodeVertexBillingLabelsHeader(billingLabels);
+  if (encodedBilling) {
+    headers["X-Vertex-AI-Labels"] = encodedBilling;
+  }
+  return headers;
 }
 
 function writeSecureFile(filePath: string, content: string): void {
@@ -250,6 +338,8 @@ export function resolveConfig(
     impersonateServiceAccount: rawImpersonate?.trim() || undefined,
     anthropicCacheTtl,
     geminiCacheTtlSeconds,
+    billingLabels: normalizeBillingLabels(saved.billingLabels),
+    observabilityLabels: normalizeObservabilityLabels(saved.observabilityLabels),
   };
 }
 
@@ -562,6 +652,8 @@ export function registerGoogleVertexProvider(
   geminiCacheTtlSeconds: number = DEFAULT_GEMINI_CACHE_TTL_SECONDS,
   resolveCredentialsFile: () => string = () =>
     resolveStrictCredentialsFile(currentConfig),
+  billingLabels: Record<string, string> = {},
+  observabilityLabels: Record<string, string> = {},
 ): void {
   if (!project) return;
   const googleVertexApi = getApiProvider("google-vertex");
@@ -575,6 +667,9 @@ export function registerGoogleVertexProvider(
   // and prepends `v1/projects/<project>/locations/<location>/...` instead of
   // switching to `ResourceScope.COLLECTION`.
   const sdkTemplateBaseUrl = "https://{location}-aiplatform.googleapis.com";
+  const obsHeaders = buildObservabilityHeaders(observabilityLabels);
+  const hasObsHeaders = Object.keys(obsHeaders).length > 0;
+  const hasBillingLabels = Object.keys(billingLabels).length > 0;
 
   pi.registerProvider("google-vertex", {
     baseUrl: sdkTemplateBaseUrl,
@@ -593,8 +688,34 @@ export function registerGoogleVertexProvider(
               ...model,
               baseUrl: sdkTemplateBaseUrl,
             };
+            const mergedHeaders = hasObsHeaders
+              ? { ...obsHeaders, ...options?.headers }
+              : options?.headers;
+            const onPayload = hasBillingLabels
+              ? async (payload: unknown, m: Model<Api>) => {
+                  const next = options?.onPayload
+                    ? await options.onPayload(payload, m)
+                    : undefined;
+                  const target = (next !== undefined ? next : payload) as
+                    | { config?: { labels?: Record<string, string> } }
+                    | undefined;
+                  if (target && typeof target === "object") {
+                    const existingConfig = target.config ?? {};
+                    target.config = {
+                      ...existingConfig,
+                      labels: {
+                        ...billingLabels,
+                        ...(existingConfig.labels ?? {}),
+                      },
+                    };
+                  }
+                  return target;
+                }
+              : options?.onPayload;
             return googleVertexApi.streamSimple(patchedModel, context, {
               ...options,
+              ...(mergedHeaders ? { headers: mergedHeaders } : {}),
+              ...(onPayload ? { onPayload } : {}),
               // Pass `<authenticated>` so Pi's google-vertex adapter uses GoogleAuth
               // with `keyFilename` instead of treating `$GOOGLE_CLOUD_PROJECT` as a Vertex API key.
               apiKey: "<authenticated>",
@@ -615,12 +736,18 @@ function registerAllVertexProviders(
 ): void {
   const baseUrl = getVertexBaseUrl(config.location);
   const strictResolver = () => resolveStrictCredentialsFile(config);
+  const anthropicLabelHeaders = buildAnthropicLabelHeaders(
+    config.billingLabels,
+    config.observabilityLabels,
+  );
   registerGoogleVertexProvider(
     pi,
     config.project,
     baseUrl,
     config.geminiCacheTtlSeconds,
     strictResolver,
+    config.billingLabels,
+    config.observabilityLabels,
   );
   registerAnthropicVertexProvider(
     pi,
@@ -629,6 +756,7 @@ function registerAllVertexProviders(
     baseUrl,
     config.anthropicCacheTtl,
     strictResolver,
+    anthropicLabelHeaders,
   );
   registerVertexImagesProvider(
     pi,
@@ -659,6 +787,10 @@ function readJsonConfig(path: string): VertexSetupConfig {
 }
 
 function writeSetupConfig(config: VertexSetupConfig): void {
+  const billingLabels = normalizeBillingLabels(config.billingLabels);
+  const observabilityLabels = normalizeObservabilityLabels(
+    config.observabilityLabels,
+  );
   const payload: VertexSetupConfig = {
     project: config.project,
     location: config.location,
@@ -671,6 +803,10 @@ function writeSetupConfig(config: VertexSetupConfig): void {
       : {}),
     anthropicCacheTtl: config.anthropicCacheTtl,
     geminiCacheTtlSeconds: config.geminiCacheTtlSeconds,
+    ...(Object.keys(billingLabels).length > 0 ? { billingLabels } : {}),
+    ...(Object.keys(observabilityLabels).length > 0
+      ? { observabilityLabels }
+      : {}),
   };
   writeSecureFile(CONFIG_FILE, `${JSON.stringify(payload, null, 2)}\n`);
 }
@@ -764,11 +900,36 @@ export function parseSetupArgs(args: string): Partial<VertexSetupConfig> {
         parsed.geminiCacheTtlSeconds =
           value === "off" ? 0 : Math.max(0, Number.parseInt(value, 10) || 0);
         break;
+      case "--billing-label": {
+        const sep = value.indexOf("=");
+        if (sep > 0) {
+          parsed.billingLabels = {
+            ...parsed.billingLabels,
+            [value.slice(0, sep)]: value.slice(sep + 1),
+          };
+        }
+        break;
+      }
+      case "--observability-label": {
+        const sep = value.indexOf("=");
+        if (sep > 0) {
+          parsed.observabilityLabels = {
+            ...parsed.observabilityLabels,
+            [value.slice(0, sep)]: value.slice(sep + 1),
+          };
+        }
+        break;
+      }
     }
   };
 
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i]!;
+    if (token === "--clear-labels") {
+      parsed.billingLabels = {};
+      parsed.observabilityLabels = {};
+      continue;
+    }
     if (!token.startsWith("--")) {
       positional.push(token);
       continue;
@@ -966,6 +1127,12 @@ function registerSetupCommand(pi: ExtensionAPI): void {
       impersonateServiceAccount,
       anthropicCacheTtl,
       geminiCacheTtlSeconds,
+      ...(cli.billingLabels !== undefined
+        ? { billingLabels: cli.billingLabels }
+        : {}),
+      ...(cli.observabilityLabels !== undefined
+        ? { observabilityLabels: cli.observabilityLabels }
+        : {}),
     });
     registerAllVertexProviders(pi, updated);
     updateStatus(ctx, updated);
