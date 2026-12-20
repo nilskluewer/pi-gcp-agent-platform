@@ -1,5 +1,9 @@
 # Patch notes
 
+## 0.4.2
+
+- Updated the package description and README for the Gemini platform name, while keeping Gemini Enterprise Agent Platform and Vertex AI searchable. The install name and providers are unchanged.
+
 ## 0.4.0
 
 ### Three authentication methods

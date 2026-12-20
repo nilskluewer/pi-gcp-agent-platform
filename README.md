@@ -1,5 +1,7 @@
 # @nilskluewer/pi-gcp-agent-platform
 
+Use Claude, Gemini, and Gemini image generation in the Pi coding agent through Google Cloud's [Gemini platform](https://docs.cloud.google.com/gemini/platform/name-changes), previously called Gemini Enterprise Agent Platform and Vertex AI.
+
 ![Vertex AI setup with ADC, Service Account JSON key, and Service Account impersonation](./assets/authentication-setup.png)
 
 **Three authentication methods for Claude and Gemini on Vertex AI:**
@@ -14,10 +16,7 @@ Run `/setup-gemini-vertexai` to choose a method. If the selected credentials fai
 
 ## Overview
 
-Use Claude and Gemini models through Google Cloud Vertex AI / Gemini Enterprise Agent
-Platform in [pi](https://github.com/earendil-works/pi).
-
-This package contains Vertex model adapters:
+The extension registers these model providers in Pi:
 
 - `anthropic-vertex` uses Anthropic's `AnthropicVertex` client for Claude.
 - `google-vertex` uses pi's native Google Vertex provider for Gemini.
