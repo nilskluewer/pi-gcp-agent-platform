@@ -2,9 +2,21 @@
 
 ## 0.5.0
 
+### `/gcp-setup` and `/gcp-cache`
+
+- `/gcp-setup` configures Google Cloud for all providers in this package. `/setup-gemini-vertexai` and `/setup-vertexai` remain aliases.
+- With a project configured, `/gcp-setup` lists the active setup. Select a value to change it; prompts start with the current value.
+- `/gcp-setup` flags change only the settings they name. The project argument is optional once a project is configured.
+- `/gcp-cache` shows and changes cache TTLs. `/vertex-cache` remains an alias.
+- Changing one setting keeps a project, location, or credential path that came from environment variables.
+
+### Tracking ID
+
+- Set a tracking ID in `/gcp-setup` or with `--tracking-id <id|off>` to attribute Claude and Gemini usage in inference logs and Cloud Billing.
+
 ### Custom Vertex AI metadata labels
 
-- Added optional `billingLabels` and `observabilityLabels` configuration in `~/.pi/agent/gcp-agent-platform.json` and via `/setup-gemini-vertexai` flags (`--billing-label key=value`, `--observability-label key=value`, `--clear-labels`).
+- Added optional `billingLabels` and `observabilityLabels` configuration in `~/.pi/agent/gcp-agent-platform.json` and via `/gcp-setup` flags (`--billing-label key=value`, `--observability-label key=value`, `--clear-labels`).
 - `billingLabels` are forwarded to Cloud Billing (pay-as-you-go) via `config.labels` on Gemini (`google-vertex`) and base64-encoded `X-Vertex-AI-Labels` on Claude (`anthropic-vertex`).
 - `observabilityLabels` are sent as `x-goog-agent-platform-observability-label-<key>: <value>` headers on both Gemini and Claude for `aiplatform.googleapis.com/inference_request` logs.
 - Cached `AnthropicVertex` clients by static label headers so GoogleAuth tokens stay reused across turns.

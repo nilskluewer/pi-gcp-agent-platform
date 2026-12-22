@@ -1,19 +1,18 @@
-// Regression: Enter keeps the current project; Escape cancels without saving.
-// Exercises the registered setup command with controlled UI responses. No GCP calls.
+// Setup and cache commands: the active setup is visible, editable per field, and safe to cancel.
+// Exercises the registered commands with scripted UI responses. No GCP calls.
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const tmp = mkdtempSync(join(tmpdir(), "vertex-setup-test-"));
 try {
   process.env.PI_CODING_AGENT_DIR = tmp;
-  for (const name of ["GOOGLE_CLOUD_PROJECT", "ANTHROPIC_VERTEX_PROJECT_ID", "GCLOUD_PROJECT", "GOOGLE_APPLICATION_CREDENTIALS", "VERTEX_IMPERSONATE_SERVICE_ACCOUNT"]) {
+  for (const name of ["GOOGLE_CLOUD_PROJECT", "ANTHROPIC_VERTEX_PROJECT_ID", "GCLOUD_PROJECT", "GOOGLE_APPLICATION_CREDENTIALS", "VERTEX_IMPERSONATE_SERVICE_ACCOUNT", "GOOGLE_CLOUD_LOCATION", "CLOUD_ML_REGION", "VERTEX_REGION", "PI_CACHE_RETENTION"]) {
     delete process.env[name];
   }
   const configPath = join(tmp, "gcp-agent-platform.json");
   const keyPath = join(tmp, "key.json");
-  writeFileSync(configPath, JSON.stringify({ project: "existing-project", location: "eu" }));
   writeFileSync(keyPath, JSON.stringify({ type: "service_account", client_email: "test@example.iam.gserviceaccount.com", private_key: "test-only-not-a-real-key" }));
   const {
     default: extension,
@@ -23,62 +22,156 @@ try {
     normalizeBillingLabels,
     normalizeObservabilityLabels,
     parseSetupArgs,
+    withTrackingId,
   } = await import("../extensions/gcp-agent-platform/index.ts");
   const { createVertexClientOpts } = await import("../extensions/gcp-agent-platform/anthropic.ts");
   const commands = new Map();
   extension({ registerCommand: (name, command) => commands.set(name, command), registerProvider() {}, on() {} });
-  let prompts = [];
-  const run = async (projectInput, authChoice = 1, cancelAt) => {
+  const readConfig = () => JSON.parse(readFileSync(configPath, "utf8"));
+  const AUTH = "Vertex AI authentication method";
+  const PROJECT = "Google Cloud project ID";
+  const LOCATION = "Vertex AI location (eu, global, us, ...)";
+  const MENU = "Google Cloud setup — select a setting to change it";
+
+  // Answers dialogs from a script of [title prefix, answer] steps. Select answers match an
+  // option by prefix; undefined means Escape. Fails on any unexpected dialog.
+  const run = async (command, steps, args = "") => {
     const notices = [];
-    prompts = [];
-    await commands.get("setup-gemini-vertexai").handler("", {
+    const dialogs = [];
+    const next = (title, details) => {
+      dialogs.push({ title, ...details });
+      const step = steps.shift();
+      assert.ok(step, `unexpected dialog: ${title}`);
+      assert.ok(title.startsWith(step[0]), `expected dialog "${step[0]}", got "${title}"`);
+      return step[1];
+    };
+    await commands.get(command).handler(args, {
       hasUI: true,
+      mode: "rpc",
       ui: {
-        input: async (title) => {
-          prompts.push(title);
-          if (title === cancelAt) return undefined;
-          if (title === "Google Cloud project ID") return projectInput;
-          if (title.includes("key file path") || title.startsWith("Source Service Account")) return keyPath;
-          if (title === "Target Service Account email to impersonate") return "target@example.iam.gserviceaccount.com";
-          return "";
-        },
-        select: async (title, choices) => {
-          prompts.push(title);
-          if (title === cancelAt) return undefined;
-          return title === "Vertex AI authentication method" ? choices[authChoice] : choices[0];
+        input: async (title, placeholder) => next(title, { placeholder }),
+        select: async (title, options) => {
+          const answer = next(title, { options });
+          if (answer === undefined) return undefined;
+          const option = options.find((candidate) => candidate.startsWith(answer));
+          assert.ok(option, `no option "${answer}" in ${JSON.stringify(options)}`);
+          return option;
         },
         notify: (message) => notices.push(message),
         setStatus() {},
         confirm: async () => false,
       },
     });
-    return notices;
+    assert.deepEqual(steps, [], "all scripted dialogs must be shown");
+    return { notices, dialogs };
   };
-  const notices = await run("");
-  assert.ok(!notices.some((message) => message.startsWith("Usage:")), "Enter must continue setup, not show usage");
-  let saved = JSON.parse(readFileSync(configPath, "utf8"));
-  assert.equal(saved.project, "existing-project");
-  assert.equal(saved.authMode, "service-account", "Enter must allow switching authentication");
-  assert.equal(saved.location, "eu", "Enter must keep the current location");
-  assert.deepEqual(prompts.slice(0, 3), ["Vertex AI authentication method", "Google Cloud project ID", "Vertex AI location (eu, global, us, ...)"]);
-  for (const [choice, mode] of [[0, "adc"], [2, "impersonation"], [1, "service-account"]]) {
-    await run("", choice);
-    saved = JSON.parse(readFileSync(configPath, "utf8"));
-    assert.equal(saved.authMode, mode);
-    assert.equal(saved.project, "existing-project");
-    assert.deepEqual(prompts.slice(0, 3), ["Vertex AI authentication method", "Google Cloud project ID", "Vertex AI location (eu, global, us, ...)"]);
+
+  assert.deepEqual(
+    [...commands.keys()],
+    ["gcp-setup", "setup-gemini-vertexai", "setup-vertexai", "gcp-cache", "vertex-cache"],
+  );
+
+  // First setup: Escape at any step saves nothing.
+  const firstSteps = [
+    [AUTH, "service-account"],
+    [PROJECT, "  first-project  "],
+    [LOCATION, ""],
+    ["Service Account JSON key file path", keyPath],
+  ];
+  for (let i = 0; i < firstSteps.length; i++) {
+    const { notices } = await run("gcp-setup", [...firstSteps.slice(0, i), [firstSteps[i][0], undefined]]);
+    assert.ok(!existsSync(configPath), `Escape at ${firstSteps[i][0]} must not save`);
+    assert.deepEqual(notices, []);
   }
-  await run("  replacement-project  ");
-  saved = JSON.parse(readFileSync(configPath, "utf8"));
-  assert.equal(saved.project, "replacement-project", "Explicit input must replace the current project and trim whitespace");
-  const beforeCancel = readFileSync(configPath, "utf8");
-  const cancelledNotices = await run(undefined);
-  assert.equal(readFileSync(configPath, "utf8"), beforeCancel, "Escape must not save changes");
-  assert.deepEqual(cancelledNotices, [], "Escape must cancel without a usage error");
-  for (const title of ["Vertex AI authentication method", "Vertex AI location (eu, global, us, ...)"]) {
-    await run("", 1, title);
-    assert.equal(readFileSync(configPath, "utf8"), beforeCancel, `Cancel at ${title} must not save changes`);
+  await run("gcp-setup", [...firstSteps, [MENU, "Done"]]);
+  let saved = readConfig();
+  assert.equal(saved.project, "first-project");
+  assert.equal(saved.location, "eu");
+  assert.equal(saved.authMode, "service-account");
+
+  // An existing setup opens as a menu with every active value; leaving it changes nothing.
+  const beforeView = readFileSync(configPath, "utf8");
+  for (const leave of ["Done", undefined]) {
+    const { dialogs, notices } = await run("gcp-setup", [[MENU, leave]]);
+    assert.deepEqual(dialogs[0].options, [
+      "Project         first-project",
+      "Location        eu",
+      `Authentication  Service Account key (${keyPath})`,
+      "Claude cache    5m",
+      "Gemini cache    300s",
+      "Tracking ID     not set",
+      "Done",
+    ]);
+    assert.deepEqual(notices, []);
+    assert.equal(readFileSync(configPath, "utf8"), beforeView);
   }
+
+  // Editors start from the active value; empty input and Escape keep it.
+  for (const [row, title, value] of [["Project", PROJECT, "first-project"], ["Location", LOCATION, "eu"]]) {
+    for (const answer of ["", undefined]) {
+      const { dialogs } = await run("gcp-setup", [[MENU, row], [title, answer], [MENU, "Done"]]);
+      assert.equal(dialogs[1].placeholder, value);
+      assert.equal(readFileSync(configPath, "utf8"), beforeView);
+    }
+  }
+  await run("gcp-setup", [[MENU, "Project"], [PROJECT, " replacement-project "], [MENU, "Done"]]);
+  saved = readConfig();
+  assert.deepEqual(saved, { ...JSON.parse(beforeView), project: "replacement-project" });
+
+  // The current choice is listed first, so Enter keeps it.
+  const { dialogs: authDialogs } = await run("gcp-setup", [
+    [MENU, "Authentication"],
+    [AUTH, "impersonation"],
+    ["Target Service Account email", "target@example.iam.gserviceaccount.com"],
+    ["Source Service Account JSON key file", keyPath],
+    [MENU, "Done"],
+  ]);
+  assert.equal(authDialogs[1].options[0], "service-account (Service Account JSON key file) — current");
+  assert.equal(authDialogs[3].placeholder, undefined, "a service-account key must not be offered as impersonation source");
+  saved = readConfig();
+  assert.equal(saved.authMode, "impersonation");
+  assert.equal(saved.impersonateServiceAccount, "target@example.iam.gserviceaccount.com");
+
+  // Flags change only what they name; the impersonation source identity must survive.
+  await run("gcp-setup", [], "--tracking-id ctd-7f93b12a");
+  assert.deepEqual(readConfig(), {
+    ...saved,
+    billingLabels: { app: "pi", component: "ctd-7f93b12a" },
+    observabilityLabels: { "ctd-user": "ctd-7f93b12a" },
+  });
+  const beforeInvalid = readFileSync(configPath, "utf8");
+  const invalid = await run("gcp-setup", [], "--tracking-id Not.Valid");
+  assert.match(invalid.notices[0], /^Tracking ID must be/);
+  assert.equal(readFileSync(configPath, "utf8"), beforeInvalid);
+
+  // Tracking ID through the menu: replace, reject, remove.
+  const { dialogs: trackingDialogs } = await run("gcp-setup", [
+    [MENU, "Tracking ID     ctd-7f93b12a"],
+    ["Tracking ID", "ctd-000000000001"],
+    [MENU, "Tracking ID     ctd-000000000001"],
+    ["Tracking ID", "Not Valid"],
+    [MENU, "Done"],
+  ]);
+  assert.equal(trackingDialogs[1].placeholder, "ctd-7f93b12a");
+  assert.equal(readConfig().billingLabels.component, "ctd-000000000001");
+  await run("gcp-setup", [[MENU, "Tracking ID"], ["Tracking ID", ""], [MENU, "Done"]]);
+  assert.equal(readConfig().observabilityLabels, undefined);
+  assert.deepEqual(readConfig().billingLabels, { app: "pi" });
+  assert.deepEqual(
+    withTrackingId({ billingLabels: { component: "team" }, observabilityLabels: { env: "dev" } }, undefined),
+    { billingLabels: { component: "team" }, observabilityLabels: { env: "dev" } },
+  );
+
+  // Cache TTLs through both commands, including a value that is not a preset.
+  await run("gcp-cache", [["Google Cloud cache TTLs", "Gemini — 300s"], ["Gemini cache", "custom"], ["Gemini cache TTL in seconds", "900"]]);
+  const { dialogs: ttlDialogs } = await run("gcp-setup", [[MENU, "Gemini cache    900s"], ["Gemini cache", "900s"], [MENU, "Done"]]);
+  assert.equal(ttlDialogs[1].options[0], "900s — current");
+  await run("gcp-cache", [], "anthropic 1h");
+  assert.equal(readConfig().geminiCacheTtlSeconds, 900);
+  assert.equal(readConfig().anthropicCacheTtl, "1h");
+  const { notices: badTtl } = await run("gcp-cache", [], "gemini 5m");
+  assert.match(badTtl[0], /^Usage: \/gcp-cache gemini/);
+  assert.equal(readConfig().geminiCacheTtlSeconds, 900);
 
   // Vertex billing & observability label normalization, header encoding, and CLI flags
   assert.deepEqual(
@@ -117,7 +210,7 @@ try {
   assert.deepEqual(cleared.billingLabels, {});
   assert.deepEqual(cleared.observabilityLabels, {});
 
-  await commands.get("setup-gemini-vertexai").handler(
+  await commands.get("gcp-setup").handler(
     "replacement-project eu --billing-label app=pi --billing-label component=ctd-7f93b12a --observability-label ctd-user=ctd-7f93b12a",
     { hasUI: false, ui: { notify() {}, setStatus() {} } },
   );
@@ -125,7 +218,7 @@ try {
   assert.deepEqual(saved.billingLabels, { app: "pi", component: "ctd-7f93b12a" });
   assert.deepEqual(saved.observabilityLabels, { "ctd-user": "ctd-7f93b12a" });
 
-  await commands.get("setup-gemini-vertexai").handler(
+  await commands.get("gcp-setup").handler(
     "replacement-project eu --clear-labels",
     { hasUI: false, ui: { notify() {}, setStatus() {} } },
   );
@@ -133,7 +226,7 @@ try {
   assert.equal(saved.billingLabels, undefined);
   assert.equal(saved.observabilityLabels, undefined);
 
-  console.log("setup regression ok: auth → project → location for all modes; Enter keeps defaults; explicit project replaces default; Escape cancels; labels verified");
+  console.log("setup ok: first setup, menu, prefilled values, authentication, tracking ID, cache TTLs, labels, and cancellation");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

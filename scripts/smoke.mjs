@@ -55,7 +55,7 @@ const onData = (chunk) => {
           return finish("get_commands failed: " + JSON.stringify(message))
         }
         const commands = (message.data?.commands ?? []).map((cmd) => cmd.name)
-        const requiredCommands = ["setup-gemini-vertexai", "setup-vertexai", "vertex-cache"]
+        const requiredCommands = ["gcp-setup", "setup-gemini-vertexai", "setup-vertexai", "gcp-cache", "vertex-cache"]
         const missingCommands = requiredCommands.filter((name) => !commands.includes(name))
         if (missingCommands.length > 0) {
           return finish(

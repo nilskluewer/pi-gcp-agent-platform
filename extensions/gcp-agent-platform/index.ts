@@ -45,6 +45,7 @@ import {
   type AnthropicCacheTtl,
 } from "./anthropic.ts";
 import { registerVertexImagesProvider } from "./images.ts";
+import { promptChoice, promptText, type Choice } from "./prompts.ts";
 
 export type { AnthropicCacheTtl } from "./anthropic.ts";
 export type AuthMode = "adc" | "service-account" | "impersonation";
@@ -104,6 +105,11 @@ const OBSERVABILITY_HEADER_PREFIX =
 const BILLING_LABEL_KEY_PATTERN = /^[a-z][a-z0-9_-]{0,62}$/;
 const BILLING_LABEL_VALUE_PATTERN = /^[a-z0-9_-]{0,63}$/;
 const OBSERVABILITY_LABEL_KEY_PATTERN = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+const TRACKING_LABEL_KEY = "ctd-user";
+// The ID is also a billing label value, which only allows lowercase characters.
+const TRACKING_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+const INVALID_TRACKING_ID_MESSAGE =
+  "Tracking ID must be 1-63 lowercase letters, digits, hyphens, or underscores, starting with a letter or digit (example: ctd-7f93b12a0001).";
 const MAX_VERTEX_LABELS = 32;
 const MAX_OBSERVABILITY_VALUE_BYTES = 1024;
 
@@ -124,8 +130,10 @@ const INITIAL_ENV = {
   PI_CACHE_RETENTION: process.env.PI_CACHE_RETENTION,
 };
 
-let savedConfig: VertexSetupConfig = readSetupConfig();
-let currentConfig: ResolvedVertexConfig = resolveConfig(savedConfig, INITIAL_ENV);
+let currentConfig: ResolvedVertexConfig = resolveConfig(
+  readSetupConfig(),
+  INITIAL_ENV,
+);
 applyEnvironment(currentConfig);
 
 export default function (pi: ExtensionAPI) {
@@ -197,6 +205,42 @@ export function normalizeObservabilityLabels(
     result[key] = value;
   }
   return result;
+}
+
+type VertexLabels = Pick<
+  ResolvedVertexConfig,
+  "billingLabels" | "observabilityLabels"
+>;
+
+export function isValidTrackingId(id: string): boolean {
+  return TRACKING_ID_PATTERN.test(id);
+}
+
+export function getTrackingId(labels: VertexLabels): string | undefined {
+  return labels.observabilityLabels[TRACKING_LABEL_KEY];
+}
+
+/**
+ * Sets the tracking ID in the inference-log label and in the `component` billing
+ * label, or removes it from both. Unrelated labels stay unchanged.
+ */
+export function withTrackingId(
+  labels: VertexLabels,
+  id: string | undefined,
+): VertexLabels {
+  const billingLabels = { ...labels.billingLabels };
+  const observabilityLabels = { ...labels.observabilityLabels };
+  if (id) {
+    observabilityLabels[TRACKING_LABEL_KEY] = id;
+    billingLabels.app ??= "pi";
+    billingLabels.component = id;
+  } else {
+    if (billingLabels.component === getTrackingId(labels)) {
+      delete billingLabels.component;
+    }
+    delete observabilityLabels[TRACKING_LABEL_KEY];
+  }
+  return { billingLabels, observabilityLabels };
 }
 
 export function buildObservabilityHeaders(
@@ -277,7 +321,7 @@ export function resolveConfig(
     saved.location ||
     DEFAULT_REGION;
 
-  // Saved explicit authMode wins when configured via /setup-gemini-vertexai;
+  // Saved explicit authMode wins when configured via /gcp-setup;
   // otherwise environment variables determine the mode. Note: VERTEX_IMPERSONATE_SERVICE_ACCOUNT
   // belongs to pi-web-search-research-llm-gcp unless authMode="impersonation" or
   // impersonateServiceAccount is explicitly configured in gcp-agent-platform.json.
@@ -344,20 +388,18 @@ export function resolveConfig(
 }
 
 function updateSavedConfig(patch: Partial<VertexSetupConfig>): ResolvedVertexConfig {
-  const nextSaved: VertexSetupConfig = {
-    ...savedConfig,
-    ...patch,
-  };
+  // Start from the active config so values that came from the environment stay
+  // in effect when only another setting changes.
+  const nextSaved: VertexSetupConfig = { ...currentConfig, ...patch };
   if (nextSaved.authMode === "adc") {
     delete nextSaved.serviceAccountKeyPath;
     delete nextSaved.impersonateServiceAccount;
   } else if (nextSaved.authMode === "service-account") {
     delete nextSaved.impersonateServiceAccount;
   }
-  savedConfig = nextSaved;
-  writeSetupConfig(savedConfig);
+  writeSetupConfig(nextSaved);
   // Interactive setup / cache commands explicitly set the active runtime config.
-  currentConfig = resolveConfig(savedConfig, undefined);
+  currentConfig = resolveConfig(nextSaved, undefined);
   applyEnvironment(currentConfig);
   return currentConfig;
 }
@@ -866,9 +908,11 @@ function runApplicationDefaultLogin(): void {
   });
 }
 
-export function parseSetupArgs(args: string): Partial<VertexSetupConfig> {
+export function parseSetupArgs(
+  args: string,
+): Partial<VertexSetupConfig> & { trackingId?: string } {
   const tokens = args.trim().split(/\s+/).filter(Boolean);
-  const parsed: Partial<VertexSetupConfig> = {};
+  const parsed: ReturnType<typeof parseSetupArgs> = {};
   const positional: string[] = [];
 
   const applyFlag = (flag: string, value: string): void => {
@@ -899,6 +943,9 @@ export function parseSetupArgs(args: string): Partial<VertexSetupConfig> {
       case "--gemini-ttl":
         parsed.geminiCacheTtlSeconds =
           value === "off" ? 0 : Math.max(0, Number.parseInt(value, 10) || 0);
+        break;
+      case "--tracking-id":
+        parsed.trackingId = value;
         break;
       case "--billing-label": {
         const sep = value.indexOf("=");
@@ -947,346 +994,485 @@ export function parseSetupArgs(args: string): Partial<VertexSetupConfig> {
   return parsed;
 }
 
-async function promptAnthropicTtl(
+function formatGeminiTtl(seconds: number): string {
+  return seconds > 0 ? `${seconds}s` : "off";
+}
+
+function describeAuth(config: ResolvedVertexConfig): string {
+  if (config.authMode === "service-account") {
+    return `Service Account key (${config.serviceAccountKeyPath ?? "no key file"})`;
+  }
+  if (config.authMode === "impersonation") {
+    return `impersonate ${config.impersonateServiceAccount ?? "no target"} (source: ${config.serviceAccountKeyPath ?? "ADC"})`;
+  }
+  return "Application Default Credentials";
+}
+
+function promptAnthropicTtl(
   ctx: ExtensionCommandContext,
   current: AnthropicCacheTtl,
 ): Promise<AnthropicCacheTtl | undefined> {
-  const choice = await ctx.ui.select(
-    "Anthropic 5.5 (Haiku/Sonnet/Opus) prompt cache TTL",
+  return promptChoice<AnthropicCacheTtl>(
+    ctx,
+    "Claude prompt cache TTL",
     [
-      "5m (short — 1.25x write, 90-95% read discount)",
-      "1h (long — 2.0x write, 90-95% read discount)",
-      "off (disable prompt caching)",
+      { value: "5m", label: "5m (short — 1.25x write, 90-95% read discount)" },
+      { value: "1h", label: "1h (long — 2.0x write, 90-95% read discount)" },
+      { value: "off", label: "off (disable prompt caching)" },
     ],
+    current,
   );
-  if (!choice) return undefined;
-  if (choice.startsWith("1h")) return "1h";
-  if (choice.startsWith("off")) return "off";
-  if (choice.startsWith("5m")) return "5m";
-  return current;
 }
 
 async function promptGeminiTtl(
   ctx: ExtensionCommandContext,
   current: number,
 ): Promise<number | undefined> {
-  const choice = await ctx.ui.select(
-    "Gemini (3.5-flash-lite / 3.8-flash / 4-argon) cache TTL",
-    [
-      "300s (5m default implicit cache warming)",
-      "600s (10m)",
-      "1800s (30m)",
-      "3600s (1h)",
-      "custom (enter seconds)",
-      "off (disable cache warming)",
-    ],
+  const presets: Choice<number | "custom">[] = [
+    { value: 300, label: "300s (5m)" },
+    { value: 600, label: "600s (10m)" },
+    { value: 1800, label: "1800s (30m)" },
+    { value: 3600, label: "3600s (1h)" },
+    { value: 0, label: "off (disable cache warming)" },
+  ];
+  if (!presets.some((preset) => preset.value === current)) {
+    presets.unshift({ value: current, label: `${current}s` });
+  }
+  const choice = await promptChoice<number | "custom">(
+    ctx,
+    "Gemini cache warming TTL",
+    [...presets, { value: "custom", label: "custom (enter seconds)" }],
+    current,
   );
-  if (!choice) return undefined;
-  if (choice.startsWith("off")) return 0;
-  if (choice.startsWith("custom")) {
-    const customInput = await ctx.ui.input(
-      "Gemini cache TTL in seconds (0 to disable)",
-      String(current),
+  if (choice !== "custom") return choice;
+
+  const input = await promptText(
+    ctx,
+    "Gemini cache TTL in seconds (0 to disable)",
+    String(current),
+  );
+  if (input === undefined) return undefined;
+  if (!/^\d+$/.test(input)) {
+    ctx.ui.notify("Enter the cache TTL as a whole number of seconds.", "error");
+    return undefined;
+  }
+  return Number.parseInt(input, 10);
+}
+
+async function promptProject(
+  ctx: ExtensionCommandContext,
+): Promise<string | undefined> {
+  const input = await promptText(
+    ctx,
+    "Google Cloud project ID",
+    currentConfig.project,
+  );
+  if (input === undefined) return undefined;
+  const project = input || currentConfig.project;
+  if (!project) ctx.ui.notify("A Google Cloud project ID is required.", "error");
+  return project;
+}
+
+async function promptLocation(
+  ctx: ExtensionCommandContext,
+): Promise<string | undefined> {
+  const input = await promptText(
+    ctx,
+    "Vertex AI location (eu, global, us, ...)",
+    currentConfig.location,
+  );
+  return input === undefined ? undefined : input || currentConfig.location;
+}
+
+function promptAuthMode(
+  ctx: ExtensionCommandContext,
+  current: AuthMode | undefined,
+): Promise<AuthMode | undefined> {
+  return promptChoice<AuthMode>(
+    ctx,
+    "Vertex AI authentication method",
+    [
+      { value: "adc", label: "adc (Application Default Credentials)" },
+      {
+        value: "service-account",
+        label: "service-account (Service Account JSON key file)",
+      },
+      {
+        value: "impersonation",
+        label: "impersonation (Impersonate a Service Account)",
+      },
+    ],
+    current,
+  );
+}
+
+/** Asks for the details `authMode` needs. Returns undefined when cancelled or invalid. */
+async function promptAuthDetails(
+  ctx: ExtensionCommandContext,
+  authMode: AuthMode,
+): Promise<Partial<VertexSetupConfig> | undefined> {
+  if (authMode === "adc") return { authMode };
+
+  if (authMode === "service-account") {
+    const keyPath = await promptText(
+      ctx,
+      "Service Account JSON key file path",
+      currentConfig.serviceAccountKeyPath,
+      "Example: ~/.config/gcp-agent/key.json",
     );
-    const parsedCustom = Number.parseInt(customInput?.trim() ?? "", 10);
-    if (!Number.isFinite(parsedCustom) || parsedCustom < 0) {
+    if (keyPath === undefined) return undefined;
+    if (!keyPath) {
+      ctx.ui.notify(
+        "Service Account JSON key file path is required for service-account auth mode.",
+        "error",
+      );
       return undefined;
     }
-    return parsedCustom;
+    return { authMode, serviceAccountKeyPath: keyPath };
   }
-  const parsedPreset = Number.parseInt(choice, 10);
-  return Number.isFinite(parsedPreset) && parsedPreset >= 0
-    ? parsedPreset
-    : current;
+
+  const target = await promptText(
+    ctx,
+    "Target Service Account email to impersonate",
+    currentConfig.impersonateServiceAccount,
+    "Example: sa-name@my-project.iam.gserviceaccount.com",
+  );
+  if (target === undefined) return undefined;
+  if (!isValidServiceAccountEmail(target)) {
+    ctx.ui.notify(
+      "Valid target Service Account email (<name>@<project>.iam.gserviceaccount.com) is required for impersonation mode.",
+      "error",
+    );
+    return undefined;
+  }
+  // A key saved for service-account mode is a different identity than the
+  // impersonation source, so it is only offered when impersonation is active.
+  const sourceKey = await promptText(
+    ctx,
+    "Source Service Account JSON key file",
+    currentConfig.authMode === "impersonation"
+      ? currentConfig.serviceAccountKeyPath
+      : undefined,
+    "Leave empty to use Application Default Credentials",
+  );
+  if (sourceKey === undefined) return undefined;
+  return {
+    authMode,
+    impersonateServiceAccount: target,
+    serviceAccountKeyPath: sourceKey || undefined,
+  };
+}
+
+async function promptTrackingId(
+  ctx: ExtensionCommandContext,
+): Promise<Partial<VertexSetupConfig> | undefined> {
+  const input = await promptText(
+    ctx,
+    "Tracking ID",
+    getTrackingId(currentConfig),
+    "Pseudonymous ID sent with Claude and Gemini requests to attribute usage. Leave empty to remove it.",
+  );
+  if (input === undefined) return undefined;
+  if (input && !isValidTrackingId(input)) {
+    ctx.ui.notify(INVALID_TRACKING_ID_MESSAGE, "error");
+    return undefined;
+  }
+  return withTrackingId(currentConfig, input || undefined);
+}
+
+function applySetup(
+  pi: ExtensionAPI,
+  ctx: ExtensionCommandContext,
+  patch: Partial<VertexSetupConfig>,
+): void {
+  const updated = updateSavedConfig(patch);
+  registerAllVertexProviders(pi, updated);
+  updateStatus(ctx, updated);
+}
+
+/** Offers the gcloud login when the active auth mode depends on missing ADC. */
+async function offerAdcLogin(ctx: ExtensionCommandContext): Promise<void> {
+  const needsAdc =
+    currentConfig.authMode === "adc" ||
+    (currentConfig.authMode === "impersonation" &&
+      !currentConfig.serviceAccountKeyPath);
+  if (!ctx.hasUI || !needsAdc || checkCredentials().ok) return;
+  const runLogin = await ctx.ui.confirm(
+    "Google ADC is not configured",
+    "Run `gcloud auth application-default login` now?",
+  );
+  if (runLogin) {
+    runApplicationDefaultLogin();
+    applyEnvironment(currentConfig);
+  }
+}
+
+function notifySetup(ctx: ExtensionCommandContext): void {
+  const credentials = checkCredentials();
+  ctx.ui.notify(
+    [
+      "Google Cloud setup",
+      `project: ${currentConfig.project}`,
+      `location: ${currentConfig.location} (${getVertexBaseUrl(currentConfig.location)})`,
+      `auth: ${describeAuth(currentConfig)}`,
+      `Claude cache: ${currentConfig.anthropicCacheTtl}`,
+      `Gemini cache: ${formatGeminiTtl(currentConfig.geminiCacheTtlSeconds)}`,
+      `tracking ID: ${getTrackingId(currentConfig) ?? "not set"}`,
+      credentials.message,
+    ].join("\n"),
+    credentials.ok ? "info" : "warning",
+  );
+}
+
+/** Asks for what the providers cannot run without. Returns false when cancelled. */
+async function runFirstSetup(
+  pi: ExtensionAPI,
+  ctx: ExtensionCommandContext,
+): Promise<boolean> {
+  const authMode = await promptAuthMode(ctx, undefined);
+  if (!authMode) return false;
+  const project = await promptProject(ctx);
+  if (!project) return false;
+  const location = await promptLocation(ctx);
+  if (!location) return false;
+  const auth = await promptAuthDetails(ctx, authMode);
+  if (!auth) return false;
+  applySetup(pi, ctx, { project, location, ...auth });
+  await offerAdcLogin(ctx);
+  return true;
+}
+
+/** Lists the active setup. Each row opens its editor and saves on submit. */
+async function runSetupMenu(
+  pi: ExtensionAPI,
+  ctx: ExtensionCommandContext,
+): Promise<boolean> {
+  let changed = false;
+  for (;;) {
+    const credentialsHint = checkCredentials().ok ? "" : " — credentials not ready";
+    const rows: {
+      name: string;
+      value: string;
+      edit: () => Promise<Partial<VertexSetupConfig> | undefined>;
+    }[] = [
+      {
+        name: "Project",
+        value: currentConfig.project ?? "not set",
+        edit: async () => {
+          const project = await promptProject(ctx);
+          return project ? { project } : undefined;
+        },
+      },
+      {
+        name: "Location",
+        value: currentConfig.location,
+        edit: async () => {
+          const location = await promptLocation(ctx);
+          return location ? { location } : undefined;
+        },
+      },
+      {
+        name: "Authentication",
+        value: `${describeAuth(currentConfig)}${credentialsHint}`,
+        edit: async () => {
+          const authMode = await promptAuthMode(ctx, currentConfig.authMode);
+          return authMode ? promptAuthDetails(ctx, authMode) : undefined;
+        },
+      },
+      {
+        name: "Claude cache",
+        value: currentConfig.anthropicCacheTtl,
+        edit: async () => {
+          const ttl = await promptAnthropicTtl(
+            ctx,
+            currentConfig.anthropicCacheTtl,
+          );
+          return ttl ? { anthropicCacheTtl: ttl } : undefined;
+        },
+      },
+      {
+        name: "Gemini cache",
+        value: formatGeminiTtl(currentConfig.geminiCacheTtlSeconds),
+        edit: async () => {
+          const ttl = await promptGeminiTtl(
+            ctx,
+            currentConfig.geminiCacheTtlSeconds,
+          );
+          return ttl === undefined ? undefined : { geminiCacheTtlSeconds: ttl };
+        },
+      },
+      {
+        name: "Tracking ID",
+        value: getTrackingId(currentConfig) ?? "not set",
+        edit: () => promptTrackingId(ctx),
+      },
+    ];
+    const labels = rows.map((row) => `${row.name.padEnd(16)}${row.value}`);
+    const selected = await ctx.ui.select(
+      "Google Cloud setup — select a setting to change it",
+      [...labels, "Done"],
+    );
+    const row = selected === undefined ? undefined : rows[labels.indexOf(selected)];
+    if (!row) return changed;
+    const patch = await row.edit();
+    if (!patch) continue;
+    applySetup(pi, ctx, patch);
+    changed = true;
+    if (patch.authMode) await offerAdcLogin(ctx);
+  }
 }
 
 function registerSetupCommand(pi: ExtensionAPI): void {
-  const handler = async (args: string, ctx: ExtensionCommandContext) => {
-    const cli = parseSetupArgs(args);
-    const hasCliArgs = args.trim().length > 0;
-    let authSelection: string | undefined;
-    if (!hasCliArgs && ctx.hasUI) {
-      authSelection = await ctx.ui.select(
-        "Vertex AI authentication method",
-        [
-          "adc (Application Default Credentials)",
-          "service-account (Service Account JSON key file)",
-          "impersonation (Impersonate a Service Account)",
-        ],
-      );
-      if (authSelection === undefined) return;
-    }
+  const usage =
+    "Usage: /gcp-setup [<google-cloud-project> [location]] [--auth adc|service-account|impersonation] [--key <path>] [--impersonate <sa-email>] [--anthropic-ttl 5m|1h|off] [--gemini-ttl <seconds|off>] [--tracking-id <id|off>]";
 
-    let project = cli.project?.trim();
-    if (!project && ctx.hasUI) {
-      const projectInput = await ctx.ui.input(
-        "Google Cloud project ID",
-        currentConfig.project || "your-project-id",
-      );
-      if (projectInput === undefined) return; // Escape cancels setup.
-      project = projectInput.trim() || currentConfig.project;
-    }
-    if (!project) {
-      ctx.ui.notify(
-        "Usage: /setup-gemini-vertexai <google-cloud-project> [location] [--auth adc|service-account|impersonation] [--key <path>] [--impersonate <sa-email>] [--anthropic-ttl 5m|1h|off] [--gemini-ttl <seconds|off>]",
-        "error",
-      );
+  const handler = async (args: string, ctx: ExtensionCommandContext) => {
+    if (args.trim().length === 0) {
+      if (!ctx.hasUI) {
+        if (currentConfig.project) notifySetup(ctx);
+        else ctx.ui.notify(usage, "error");
+        return;
+      }
+      const firstSetup = !currentConfig.project;
+      if (firstSetup && !(await runFirstSetup(pi, ctx))) return;
+      const changed = await runSetupMenu(pi, ctx);
+      if (firstSetup || changed) notifySetup(ctx);
       return;
     }
 
-    let region = cli.location?.trim() || currentConfig.location || DEFAULT_REGION;
-    if (!hasCliArgs && ctx.hasUI) {
-      const regionInput = await ctx.ui.input(
-        "Vertex AI location (eu, global, us, ...)",
-        region,
+    const { trackingId, ...cli } = parseSetupArgs(args);
+    if (!cli.project && !currentConfig.project) {
+      ctx.ui.notify(usage, "error");
+      return;
+    }
+    if (trackingId && trackingId !== "off" && !isValidTrackingId(trackingId)) {
+      ctx.ui.notify(INVALID_TRACKING_ID_MESSAGE, "error");
+      return;
+    }
+
+    const patch: Partial<VertexSetupConfig> = { ...cli };
+    // Selecting impersonation without a key means ADC is the source identity.
+    if (cli.authMode === "impersonation" && !cli.serviceAccountKeyPath) {
+      patch.serviceAccountKeyPath = undefined;
+    }
+    if (trackingId) {
+      Object.assign(
+        patch,
+        withTrackingId(
+          {
+            billingLabels: cli.billingLabels ?? currentConfig.billingLabels,
+            observabilityLabels:
+              cli.observabilityLabels ?? currentConfig.observabilityLabels,
+          },
+          trackingId === "off" ? undefined : trackingId,
+        ),
       );
-      if (regionInput === undefined) return;
-      region = regionInput.trim() || region;
     }
-
-    let authMode: AuthMode = cli.authMode ?? currentConfig.authMode;
-    let serviceAccountKeyPath =
-      cli.serviceAccountKeyPath ?? currentConfig.serviceAccountKeyPath;
-    let impersonateServiceAccount =
-      cli.impersonateServiceAccount ?? currentConfig.impersonateServiceAccount;
-
-    if (!hasCliArgs && ctx.hasUI) {
-      if (authSelection?.startsWith("service-account")) {
-        authMode = "service-account";
-        const keyInput = await ctx.ui.input(
-          "Service Account JSON key file path",
-          serviceAccountKeyPath || "~/.config/gcp-agent/key.json",
-        );
-        if (!keyInput?.trim()) {
-          ctx.ui.notify(
-            "Service Account JSON key file path is required for service-account auth mode.",
-            "error",
-          );
-          return;
-        }
-        serviceAccountKeyPath = keyInput.trim();
-        impersonateServiceAccount = undefined;
-      } else if (authSelection?.startsWith("impersonation")) {
-        authMode = "impersonation";
-        const targetSaInput = await ctx.ui.input(
-          "Target Service Account email to impersonate",
-          impersonateServiceAccount ||
-            `sa-name@${project}.iam.gserviceaccount.com`,
-        );
-        if (
-          !targetSaInput?.trim() ||
-          !isValidServiceAccountEmail(targetSaInput)
-        ) {
-          ctx.ui.notify(
-            "Valid target Service Account email (<name>@<project>.iam.gserviceaccount.com) is required for impersonation mode.",
-            "error",
-          );
-          return;
-        }
-        impersonateServiceAccount = targetSaInput.trim();
-        const sourceKeyInput = await ctx.ui.input(
-          "Source Service Account JSON key file (leave blank to use default ADC)",
-          serviceAccountKeyPath || "",
-        );
-        serviceAccountKeyPath = sourceKeyInput?.trim() || undefined;
-      } else {
-        authMode = "adc";
-        serviceAccountKeyPath = undefined;
-        impersonateServiceAccount = undefined;
-      }
-    } else {
-      // Clear irrelevant fields when switching authMode via CLI flags
-      if (authMode === "adc") {
-        serviceAccountKeyPath = undefined;
-        impersonateServiceAccount = undefined;
-      } else if (authMode === "service-account") {
-        impersonateServiceAccount = undefined;
-      } else if (authMode === "impersonation" && !cli.serviceAccountKeyPath) {
-        serviceAccountKeyPath = undefined;
-      }
-    }
-
-    let anthropicCacheTtl: AnthropicCacheTtl =
-      cli.anthropicCacheTtl ?? currentConfig.anthropicCacheTtl;
-    let geminiCacheTtlSeconds: number =
-      cli.geminiCacheTtlSeconds ?? currentConfig.geminiCacheTtlSeconds;
-
-    if (!hasCliArgs && ctx.hasUI) {
-      const chosenAnthropic = await promptAnthropicTtl(ctx, anthropicCacheTtl);
-      if (chosenAnthropic) anthropicCacheTtl = chosenAnthropic;
-
-      const chosenGemini = await promptGeminiTtl(ctx, geminiCacheTtlSeconds);
-      if (chosenGemini !== undefined) geminiCacheTtlSeconds = chosenGemini;
-    }
-
-    const updated = updateSavedConfig({
-      project,
-      location: region,
-      authMode,
-      serviceAccountKeyPath,
-      impersonateServiceAccount,
-      anthropicCacheTtl,
-      geminiCacheTtlSeconds,
-      ...(cli.billingLabels !== undefined
-        ? { billingLabels: cli.billingLabels }
-        : {}),
-      ...(cli.observabilityLabels !== undefined
-        ? { observabilityLabels: cli.observabilityLabels }
-        : {}),
-    });
-    registerAllVertexProviders(pi, updated);
-    updateStatus(ctx, updated);
-
-    let credCheck = checkCredentials(updated);
-    if (
-      !credCheck.ok &&
-      ctx.hasUI &&
-      (updated.authMode === "adc" ||
-        (updated.authMode === "impersonation" &&
-          !updated.serviceAccountKeyPath))
-    ) {
-      const runLogin = await ctx.ui.confirm(
-        "Google ADC is not configured",
-        "Run `gcloud auth application-default login` now?",
-      );
-      if (runLogin) {
-        runApplicationDefaultLogin();
-        applyEnvironment(updated);
-        credCheck = checkCredentials(updated);
-      }
-    }
-
-    const geminiTtlSummary =
-      updated.geminiCacheTtlSeconds > 0
-        ? `${updated.geminiCacheTtlSeconds}s`
-        : "off";
-    ctx.ui.notify(
-      `Google Cloud Vertex AI configured: project=${updated.project}, location=${updated.location}, auth=${updated.authMode}, anthropicCache=${updated.anthropicCacheTtl}, geminiCache=${geminiTtlSummary}, endpoint=${getVertexBaseUrl(updated.location)}. ${credCheck.message}`,
-      credCheck.ok ? "info" : "warning",
-    );
+    applySetup(pi, ctx, patch);
+    await offerAdcLogin(ctx);
+    notifySetup(ctx);
   };
 
-  const command = {
+  pi.registerCommand("gcp-setup", {
     description:
-      "Configure Google Cloud Vertex AI project, location, auth (ADC / Service Account / Impersonation), and cache TTLs",
+      "View or change project, location, auth, caching, and tracking ID",
     handler,
-  };
-  pi.registerCommand("setup-gemini-vertexai", command);
-  pi.registerCommand("setup-vertexai", {
-    ...command,
-    description: "Alias for /setup-gemini-vertexai",
   });
+  for (const alias of ["setup-gemini-vertexai", "setup-vertexai"]) {
+    pi.registerCommand(alias, { description: "Alias for /gcp-setup", handler });
+  }
 }
 
 function registerCacheCommand(pi: ExtensionAPI): void {
+  const setAnthropicTtl = (
+    ctx: ExtensionCommandContext,
+    ttl: AnthropicCacheTtl,
+  ) => {
+    applySetup(pi, ctx, { anthropicCacheTtl: ttl });
+    ctx.ui.notify(`Claude prompt cache TTL set to ${ttl}.`, "info");
+  };
+  const setGeminiTtl = (ctx: ExtensionCommandContext, seconds: number) => {
+    applySetup(pi, ctx, { geminiCacheTtlSeconds: seconds });
+    ctx.ui.notify(
+      `Gemini cache TTL set to ${formatGeminiTtl(seconds)}.`,
+      "info",
+    );
+  };
+
   const handler = async (args: string, ctx: ExtensionCommandContext) => {
-    const tokens = args.trim().split(/\s+/).filter(Boolean);
-    const subcommand = tokens[0]?.toLowerCase();
+    const [subcommand, value] = args
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
 
     if (subcommand === "status") {
-      const geminiLabel =
-        currentConfig.geminiCacheTtlSeconds > 0
-          ? `${currentConfig.geminiCacheTtlSeconds}s`
-          : "off";
       ctx.ui.notify(
-        `Vertex cache TTLs — Anthropic (claude-haiku-5-5, claude-sonnet-5-5, claude-opus-5-5): ${currentConfig.anthropicCacheTtl} | Gemini (gemini-3.5-flash-lite, gemini-3.8-flash, gemini-4-argon): ${geminiLabel}`,
+        `Cache TTLs — Claude: ${currentConfig.anthropicCacheTtl} | Gemini (${[...GEMINI_CACHE_MODELS].join(", ")}): ${formatGeminiTtl(currentConfig.geminiCacheTtlSeconds)}`,
         "info",
       );
       return;
     }
 
     if (subcommand === "anthropic") {
-      const val = tokens[1]?.toLowerCase();
-      if (val !== "5m" && val !== "1h" && val !== "off") {
-        ctx.ui.notify("Usage: /vertex-cache anthropic <5m|1h|off>", "error");
+      if (value !== "5m" && value !== "1h" && value !== "off") {
+        ctx.ui.notify("Usage: /gcp-cache anthropic <5m|1h|off>", "error");
         return;
       }
-      const updated = updateSavedConfig({ anthropicCacheTtl: val });
-      registerAllVertexProviders(pi, updated);
-      updateStatus(ctx, updated);
-      ctx.ui.notify(
-        `Anthropic 5.5 Vertex prompt cache TTL set to ${val}.`,
-        "info",
-      );
+      setAnthropicTtl(ctx, value);
       return;
     }
 
     if (subcommand === "gemini") {
-      const raw = tokens[1]?.toLowerCase();
-      if (!raw) {
-        ctx.ui.notify("Usage: /vertex-cache gemini <seconds|off>", "error");
-        return;
-      }
-      const seconds =
-        raw === "off" ? 0 : Number.parseInt(raw.replace(/s$/, ""), 10);
-      if (!Number.isFinite(seconds) || seconds < 0) {
+      if (!value || !/^(off|\d+s?)$/.test(value)) {
         ctx.ui.notify(
-          "Usage: /vertex-cache gemini <seconds|off> (e.g., 300, 600, 1800, 3600, off)",
+          "Usage: /gcp-cache gemini <seconds|off> (e.g., 300, 600, 1800, 3600, off)",
           "error",
         );
         return;
       }
-      const updated = updateSavedConfig({ geminiCacheTtlSeconds: seconds });
-      registerAllVertexProviders(pi, updated);
-      updateStatus(ctx, updated);
+      setGeminiTtl(ctx, value === "off" ? 0 : Number.parseInt(value, 10));
+      return;
+    }
+
+    if (subcommand || !ctx.hasUI) {
       ctx.ui.notify(
-        `Gemini Vertex cache TTL set to ${seconds > 0 ? `${seconds}s` : "off"}.`,
+        "Usage: /gcp-cache [status | anthropic <5m|1h|off> | gemini <seconds|off>]",
         "info",
       );
       return;
     }
 
-    if (!subcommand && ctx.hasUI) {
-      const target = await ctx.ui.select("Configure Vertex AI cache TTL", [
-        `Anthropic 5.5 (Haiku/Sonnet/Opus) — current: ${currentConfig.anthropicCacheTtl}`,
-        `Gemini (3.5-flash-lite / 3.8-flash / 4-argon) — current: ${currentConfig.geminiCacheTtlSeconds > 0 ? `${currentConfig.geminiCacheTtlSeconds}s` : "off"}`,
-      ]);
-      if (!target) return;
-
-      if (target.startsWith("Anthropic")) {
-        const anthropicCacheTtl = await promptAnthropicTtl(
-          ctx,
-          currentConfig.anthropicCacheTtl,
-        );
-        if (!anthropicCacheTtl) return;
-        const updated = updateSavedConfig({ anthropicCacheTtl });
-        registerAllVertexProviders(pi, updated);
-        updateStatus(ctx, updated);
-        ctx.ui.notify(
-          `Anthropic 5.5 Vertex prompt cache TTL set to ${anthropicCacheTtl}.`,
-          "info",
-        );
-        return;
-      }
-
-      const geminiCacheTtlSeconds = await promptGeminiTtl(
-        ctx,
-        currentConfig.geminiCacheTtlSeconds,
-      );
-      if (geminiCacheTtlSeconds === undefined) {
-        ctx.ui.notify("Invalid cache TTL seconds.", "error");
-        return;
-      }
-
-      const updated = updateSavedConfig({ geminiCacheTtlSeconds });
-      registerAllVertexProviders(pi, updated);
-      updateStatus(ctx, updated);
-      ctx.ui.notify(
-        `Gemini Vertex cache TTL set to ${geminiCacheTtlSeconds > 0 ? `${geminiCacheTtlSeconds}s` : "off"}.`,
-        "info",
-      );
-      return;
-    }
-
-    ctx.ui.notify(
-      "Usage: /vertex-cache [status | anthropic <5m|1h|off> | gemini <seconds|off>]",
-      "info",
+    const target = await promptChoice<"anthropic" | "gemini">(
+      ctx,
+      "Google Cloud cache TTLs",
+      [
+        {
+          value: "anthropic",
+          label: `Claude — ${currentConfig.anthropicCacheTtl}`,
+        },
+        {
+          value: "gemini",
+          label: `Gemini — ${formatGeminiTtl(currentConfig.geminiCacheTtlSeconds)}`,
+        },
+      ],
+      undefined,
     );
+    if (target === "anthropic") {
+      const ttl = await promptAnthropicTtl(ctx, currentConfig.anthropicCacheTtl);
+      if (ttl) setAnthropicTtl(ctx, ttl);
+    } else if (target === "gemini") {
+      const ttl = await promptGeminiTtl(ctx, currentConfig.geminiCacheTtlSeconds);
+      if (ttl !== undefined) setGeminiTtl(ctx, ttl);
+    }
   };
 
+  pi.registerCommand("gcp-cache", {
+    description: "View or change prompt cache TTLs for Claude and Gemini",
+    handler,
+  });
   pi.registerCommand("vertex-cache", {
-    description:
-      "View or configure Vertex AI prompt cache TTL for Anthropic 5.5 (5m/1h/off) and Gemini (3.5-flash-lite/3.8-flash/4-argon)",
+    description: "Alias for /gcp-cache",
     handler,
   });
 }

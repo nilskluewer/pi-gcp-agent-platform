@@ -10,9 +10,9 @@ Use Claude, Gemini, and Gemini image generation in the Pi coding agent through G
 - **Service Account JSON key** — select your key file.
 - **Service Account impersonation** — select a target Service Account and source credentials.
 
-Run `/setup-gemini-vertexai` to choose a method. If the selected credentials fail, requests stop instead of falling back to another authentication method.
+Run `/gcp-setup` to choose a method. If the selected credentials fail, requests stop instead of falling back to another authentication method.
 
-**New in 0.4.0:** authentication-first setup, Enter to keep the current project and location, and cache settings through `/vertex-cache`. See [patch notes](./PATCH_NOTES.md).
+**New in 0.5.0:** `/gcp-setup` shows the active setup and lets you change each value, including a tracking ID for usage attribution. See [patch notes](./PATCH_NOTES.md).
 
 ## Overview
 
@@ -29,7 +29,7 @@ All providers share the same Google Cloud project, location, credentials, and pr
 ```bash
 pi install npm:@nilskluewer/pi-gcp-agent-platform
 pi
-/setup-gemini-vertexai
+/gcp-setup
 /model google-vertex/gemini-3.5-flash-lite
 ```
 
@@ -39,7 +39,7 @@ Select Claude in the same session:
 /model anthropic-vertex/claude-opus-5-5
 ```
 
-The legacy `/setup-vertexai` command remains available as an alias.
+`/setup-gemini-vertexai` and `/setup-vertexai` are aliases for `/gcp-setup`. `/vertex-cache` is an alias for `/gcp-cache`.
 
 ## Structure
 
@@ -48,9 +48,11 @@ The legacy `/setup-vertexai` command remains available as an alias.
 ├── extensions/
 │   └── gcp-agent-platform/
 │       ├── index.ts       # shared setup, auth, caching, and provider registration
+│       ├── prompts.ts     # dialogs that show the current value of a setting
 │       ├── anthropic.ts   # AnthropicVertex adapter for Claude
 │       └── images.ts      # Vertex AI adapter for Gemini image generation
 ├── scripts/
+│   ├── setup.test.mjs     # setup and cache command tests
 │   └── smoke.mjs          # package smoke test
 ├── LICENSE
 ├── README.md
@@ -65,24 +67,33 @@ The legacy `/setup-vertexai` command remains available as an alias.
 - Claude and/or Gemini models enabled in Vertex AI / Gemini Enterprise Agent Platform.
 - `gcloud` installed when you use Application Default Credentials (`adc`).
 
-### Run `/setup-gemini-vertexai`
+### Run `/gcp-setup`
 
-Run the setup command in pi:
+`/gcp-setup` configures Google Cloud for every provider in this package. The first run asks for the authentication method, project ID, location, and credential details. Press Escape at any of these prompts to cancel without saving.
 
-```text
-/setup-gemini-vertexai <google-cloud-project> [location]
-```
-
-Examples:
+With a project configured, the command lists the active setup. Select a row to change it; the prompt starts with the current value:
 
 ```text
-/setup-gemini-vertexai my-project-id eu
-/setup-gemini-vertexai my-project-id global
+Google Cloud setup — select a setting to change it
+
+→ Project         my-project-id
+  Location        eu
+  Authentication  Service Account key (~/.config/gcp-agent/key.json)
+  Claude cache    5m
+  Gemini cache    300s
+  Tracking ID     ctd-7f93b12a0001
+  Done
 ```
 
-Run `/setup-gemini-vertexai` without arguments to open the interactive wizard. It asks for the authentication method first, then the project ID and location, followed by credential details and prompt-caching TTLs. Press Enter at the project or location prompt to keep the current value. Press Escape at these initial prompts to cancel without saving.
+Each change is saved when you submit it. Arguments skip the menu and change only what they name:
 
-The wizard saves the configuration to:
+```text
+/gcp-setup my-project-id eu
+/gcp-setup --auth adc
+/gcp-setup --tracking-id ctd-7f93b12a0001
+```
+
+The configuration is saved to:
 
 ```text
 ~/.pi/agent/gcp-agent-platform.json
@@ -90,7 +101,7 @@ The wizard saves the configuration to:
 
 ### Authentication Options
 
-`/setup-gemini-vertexai` supports three authentication modes:
+`/gcp-setup` supports three authentication modes:
 
 1. **Application Default Credentials (`adc`)**
    Uses standard Google Application Default Credentials from `gcloud`:
@@ -122,7 +133,7 @@ The package reads the former Anthropic Vertex setup file (`~/.pi/agent/anthropic
 
 ## Prompt & Context Caching TTLs
 
-You can configure caching during `/setup-gemini-vertexai` or at any time with `/vertex-cache`.
+Configure caching with `/gcp-setup` or `/gcp-cache`.
 
 ### Anthropic Claude 5.5 Models (`claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`)
 
@@ -143,13 +154,13 @@ Gemini models on Vertex AI use **Implicit Context Caching**:
 - 95% cache read discount on `gemini-4-argon` ($0.10 per 1M tokens).
 - The extension configures the `promptCache` TTL in seconds (default `300` seconds / 5m, custom seconds, or `off`) on `gemini-3.5-flash-lite`, `gemini-3.8-flash`, and `gemini-4-argon` so pi's `CacheWarmer` keeps the implicit prefix cache warm.
 
-### `/vertex-cache` Command Usage
+### `/gcp-cache` Command Usage
 
 ```text
-/vertex-cache
-/vertex-cache status
-/vertex-cache anthropic 1h
-/vertex-cache gemini 300
+/gcp-cache
+/gcp-cache status
+/gcp-cache anthropic 1h
+/gcp-cache gemini 300
 ```
 
 ### Example `~/.pi/agent/gcp-agent-platform.json`
@@ -173,13 +184,31 @@ Gemini models on Vertex AI use **Implicit Context Caching**:
 }
 ```
 
+## Tracking ID
+
+A tracking ID attributes Claude and Gemini usage to a pseudonymous user, for example in a cost dashboard. Set it with **Tracking ID** in `/gcp-setup` or with a flag:
+
+```text
+/gcp-setup --tracking-id ctd-7f93b12a0001
+/gcp-setup --tracking-id off
+```
+
+Use 1-63 lowercase letters, digits, hyphens, or underscores, and no personal data. The ID is stored as two of the labels described below:
+
+| Setting | Label | Where it appears |
+|---------|-------|------------------|
+| `observabilityLabels` | `ctd-user=<id>` | Vertex AI inference logs |
+| `billingLabels` | `component=<id>`, plus `app=pi` when `app` is not set | Cloud Billing |
+
+Image generation requests do not send labels. Run `/reload` after editing the configuration file by hand.
+
 ## Custom Metadata Labels (Billing & Inference Logs)
 
-You can attach Google Cloud Vertex AI custom labels to every Gemini and Claude request via `~/.pi/agent/gcp-agent-platform.json` or CLI flags on `/setup-gemini-vertexai`:
+You can attach Google Cloud Vertex AI custom labels to every Gemini and Claude request via `~/.pi/agent/gcp-agent-platform.json` or CLI flags on `/gcp-setup`:
 
 - **`billingLabels`** (`--billing-label key=value`): forwarded to Cloud Billing (pay-as-you-go) via `config.labels` on Gemini and base64-encoded `X-Vertex-AI-Labels` header on Claude (`rawPredict` / `streamRawPredict`). Keys and values follow Google's lowercase `[a-z0-9_-]` rules (no PII).
 - **`observabilityLabels`** (`--observability-label key=value`): sent as `x-goog-agent-platform-observability-label-<key>: <value>` headers on both Gemini and Claude so requests appear in `aiplatform.googleapis.com/inference_request` logs under `jsonPayload.httpHeaders`.
-- Use `--clear-labels` with `/setup-gemini-vertexai` to remove saved labels.
+- Use `--clear-labels` with `/gcp-setup` to remove saved labels, including the tracking ID.
 
 ## Endpoints and Model Availability
 
