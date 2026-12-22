@@ -1,6 +1,6 @@
 {
   "name": "@nilskluewer/pi-gcp-agent-platform",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Use Claude and Gemini in the Pi coding agent through Google Cloud's Gemini platform, previously Gemini Enterprise Agent Platform and Vertex AI.",
   "type": "module",
   "keywords": [
@@ -43,7 +43,8 @@
   "pi": {
     "extensions": [
       "./extensions/gcp-agent-platform/index.ts"
-    ]
+    ],
+    "image": "https://raw.githubusercontent.com/nilskluewer/pi-gcp-agent-platform/main/assets/gcp-setup.png"
   },
   "dependencies": {
     "@anthropic-ai/vertex-sdk": "^0.19.0"

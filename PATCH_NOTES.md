@@ -1,5 +1,9 @@
 # Patch notes
 
+## 0.5.1
+
+- Added a screenshot gallery to the README and a preview image for the Pi package gallery.
+
 ## 0.5.0
 
 ### `/gcp-setup` and `/gcp-cache`

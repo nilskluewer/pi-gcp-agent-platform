@@ -2,7 +2,7 @@
 
 Use Claude, Gemini, and Gemini image generation in the Pi coding agent through Google Cloud's [Gemini platform](https://docs.cloud.google.com/gemini/platform/name-changes), previously called Gemini Enterprise Agent Platform and Vertex AI.
 
-![Vertex AI setup with ADC, Service Account JSON key, and Service Account impersonation](./assets/authentication-setup.png)
+![Google Cloud setup menu with project, location, authentication, cache, and tracking ID settings](./assets/gcp-setup.png)
 
 **Three authentication methods for Claude and Gemini on Vertex AI:**
 
@@ -23,6 +23,26 @@ The extension registers these model providers in Pi:
 - `google-vertex-images` uses Vertex AI for Gemini image generation.
 
 All providers share the same Google Cloud project, location, credentials, and prompt-caching configuration.
+
+## Gallery
+
+### Choose how to authenticate
+
+Use Application Default Credentials, a Service Account JSON key, or Service Account impersonation.
+
+![Vertex AI setup with ADC, Service Account JSON key, and Service Account impersonation](./assets/authentication-setup.png)
+
+### Control Claude prompt caching
+
+![Claude prompt cache TTL choices: 5 minutes, 1 hour, or off](./assets/claude-cache.png)
+
+### Control Gemini cache warming
+
+![Gemini cache warming TTL choices from 5 minutes to 1 hour, off, or custom](./assets/gemini-cache.png)
+
+### Attribute usage with a tracking ID
+
+![Tracking ID prompt with the current value ready to edit](./assets/tracking-id.png)
 
 ## Getting Started
 
