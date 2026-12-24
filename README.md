@@ -1,5 +1,8 @@
 # @nilskluewer/pi-gcp-agent-platform
 
+[![npm version](https://img.shields.io/npm/v/@nilskluewer/pi-gcp-agent-platform?style=for-the-badge)](https://www.npmjs.com/package/@nilskluewer/pi-gcp-agent-platform)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](https://opensource.org/licenses/MIT)
+
 Use Claude, Gemini, and Gemini image generation in the Pi coding agent through Google Cloud's [Gemini platform](https://docs.cloud.google.com/gemini/platform/name-changes), previously called Gemini Enterprise Agent Platform and Vertex AI.
 
 ![Google Cloud setup menu with project, location, authentication, cache, and tracking ID settings](./assets/gcp-setup.png)
