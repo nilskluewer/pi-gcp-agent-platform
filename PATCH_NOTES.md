@@ -1,5 +1,12 @@
 # Patch notes
 
+## 1.0.0
+
+- Optional managed authentication for `pi-web-search-research-llm-gcp`: choose **Authentication → Use /gcp-setup** in `/search-setup` to share credentials for an explicitly selected project and location. Standalone search settings are not changed.
+- **Breaking:** Images now start off, even for existing projects. Choose a model in `/gcp-setup` to enable image generation. Off and model selection persist separately per project and location.
+- Optional Gemini Decision classifiers, native image options and the deferred `vertex_generate_image` tool. Model discovery checks the selected location without retrying elsewhere.
+- `/gcp-setup` always opens the overview with live Codemode status. An unconfigured package does not register providers or change credential environment variables. Only Vertex chat sessions display the provider status.
+
 ## 0.5.1
 
 - Added a screenshot gallery to the README and a preview image for the Pi package gallery.

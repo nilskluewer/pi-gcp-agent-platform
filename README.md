@@ -1,9 +1,9 @@
-# @nilskluewer/pi-gcp-agent-platform
+# Google Cloud AI Platform for Pi
 
 [![npm version](https://img.shields.io/npm/v/@nilskluewer/pi-gcp-agent-platform?style=for-the-badge)](https://www.npmjs.com/package/@nilskluewer/pi-gcp-agent-platform)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](https://opensource.org/licenses/MIT)
 
-Use Claude, Gemini, and Gemini image generation in the Pi coding agent through Google Cloud's [Gemini platform](https://docs.cloud.google.com/gemini/platform/name-changes), previously called Gemini Enterprise Agent Platform and Vertex AI.
+Use Claude and Gemini chat on Google Cloud Vertex AI. Enable image generation and Gemini Decision classifiers independently in `/gcp-setup`. The package name remains `@nilskluewer/pi-gcp-agent-platform`.
 
 ![Google Cloud setup menu with project, location, authentication, cache, and tracking ID settings](./assets/gcp-setup.png)
 
@@ -15,7 +15,7 @@ Use Claude, Gemini, and Gemini image generation in the Pi coding agent through G
 
 Run `/gcp-setup` to choose a method. If the selected credentials fail, requests stop instead of falling back to another authentication method.
 
-**New in 0.5.0:** `/gcp-setup` shows the active setup and lets you change each value, including a tracking ID for usage attribution. See [patch notes](./PATCH_NOTES.md).
+**Upgrading to 1.0:** Existing chat, authentication and cache settings are preserved. Image generation, previously registered automatically, now starts **off**. Select a model to enable it. [Patch notes](./PATCH_NOTES.md).
 
 ## Overview
 
@@ -23,9 +23,10 @@ The extension registers these model providers in Pi:
 
 - `anthropic-vertex` uses Anthropic's `AnthropicVertex` client for Claude.
 - `google-vertex` uses pi's native Google Vertex provider for Gemini.
-- `google-vertex-images` uses Vertex AI for Gemini image generation.
+- `google-vertex-images` is the optional Pi image provider.
+- `google-vertex-decisions` is the optional Pi classifier provider.
 
-All providers share the same Google Cloud project, location, credentials, and prompt-caching configuration.
+All four use the selected project, location and credentials. Cache settings apply to chat only. The status line appears only for an active Vertex chat model.
 
 ## Gallery
 
@@ -73,7 +74,10 @@ Select Claude in the same session:
 │       ├── index.ts       # shared setup, auth, caching, and provider registration
 │       ├── prompts.ts     # dialogs that show the current value of a setting
 │       ├── anthropic.ts   # AnthropicVertex adapter for Claude
-│       └── images.ts      # Vertex AI adapter for Gemini image generation
+│       ├── images.ts      # strict Vertex credentials for non-chat requests
+│       ├── catalog.ts     # live model discovery and regional endpoints
+│       ├── google-models.ts # image and decision payloads and cost estimates
+│       └── capabilities.ts # opt-in settings, providers and deferred image tool
 ├── scripts/
 │   ├── setup.test.mjs     # setup and cache command tests
 │   └── smoke.mjs          # package smoke test
@@ -92,9 +96,7 @@ Select Claude in the same session:
 
 ### Run `/gcp-setup`
 
-`/gcp-setup` configures Google Cloud for every provider in this package. The first run asks for the authentication method, project ID, location, and credential details. Press Escape at any of these prompts to cancel without saving.
-
-With a project configured, the command lists the active setup. Select a row to change it; the prompt starts with the current value:
+`/gcp-setup` always opens the settings menu. Without a project, providers and the status line stay inactive. Select any row to change it; submitted edits save immediately. Escape cancels the current prompt. The Gemini Developer API for web search does not require this package.
 
 ```text
 Google Cloud setup — select a setting to change it
@@ -223,7 +225,7 @@ Use 1-63 lowercase letters, digits, hyphens, or underscores, and no personal dat
 | `observabilityLabels` | `ctd-user=<id>` | Vertex AI inference logs |
 | `billingLabels` | `component=<id>`, plus `app=pi` when `app` is not set | Cloud Billing |
 
-Image generation requests do not send labels. Run `/reload` after editing the configuration file by hand.
+Image and decision requests do not send labels. Run `/reload` after editing the configuration file by hand.
 
 ## Custom Metadata Labels (Billing & Inference Logs)
 
@@ -262,16 +264,24 @@ Use any Gemini model exposed by pi's Google Vertex catalog and available in the 
 /model google-vertex/gemini-4-argon
 ```
 
-### Image Model
+### Images and decisions (Pi 1.11+)
 
-`google-vertex-images/gemini-3.1-flash-image` (Nano Banana 2) is registered as a pi image model. Image models are not in `/model`; scripts reach them through the `codemode` tool (`defaultTools: ["+codemode"]`). `eu` and `global` serve it; usage counts toward session cost.
-Codemode passes no options, so put settings in the prompt: `@aspect=16:9 @size=2K` (sizes `512`, `1K`, `2K`, `4K`). Images are not saved; the script must write them to disk.
+In `/gcp-setup`, select **Image generation** or **Decision models**. Choosing a model enables that capability until you select **Off**. Requests may incur charges; there are no per-request prompts. **Change model** fetches a fresh selection. Press Esc during loading to return without changing the model. The choices in `~/.pi/agent/google-vertex-capabilities.json` are separate for each project and location. Changing either does not copy permissions; switching back restores that pair's settings. Use `/reload` in other running sessions after changes.
+
+The picker checks Google's [location matrix](https://docs.cloud.google.com/gemini/platform/resources/locations) for both capabilities and intersects image entries with the selected region's live publisher catalog. Decision models may be missing from Model Garden. The public matrix request contains no credentials, project or prompts. If a location can't be verified, requests fail closed. No global, cross-region or Developer API retry. Verification is cached for up to 15 minutes per session; project permissions and quota can still restrict use. Prices are standard estimates for recognized IDs, not invoices. New model IDs can be selectable before pricing is known; unpriced usage contributes no cost estimate.
+
+These models are **not** chat entries in `/model`. The `/gcp-setup` heading shows the live Codemode status without changing it. Start `pi --tools +codemode` for scripts, or `pi --tools +tool_search` to discover `vertex_generate_image`. The deferred tool accepts `prompt`, optional `size` and `aspectRatio`, and returns temporary image paths. Copy any files you want to keep. Extensions can also use Pi's model registry directly.
 
 ```js
-const m = await models.getModelOfType("image", "google-vertex-images", "gemini-3.1-flash-image");
-const r = await models.generateImages(m, { input: [{ type: "text", text: "@aspect=16:9 A red fox" }] });
+// Codemode: a billable example using the selected model.
+const [m] = await models.getAvailableOfType("image", "google-vertex-images");
+if (!m) return "Enable images in /gcp-setup";
+const r = await models.generateImages(m, { input: [{ type: "text", text: "A red fox" }] }, { aspectRatio: "16:9", size: "1K" });
+if (r.stopReason !== "stop") return r.errorMessage;
 for (const b of r.output) if (b.type === "image") image(b);
 ```
+
+`image()` displays the result and saves a temporary file. Native options override the legacy `@aspect=` and `@size=` directives. For classification use `models.getAvailableOfType("classifier", "google-vertex-decisions")` and `models.classify()` with Pi's `bool`, `choice` or `score` questions. Text state and optional image inputs are supported. See [Pi Codemode](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/codemode.md#models) and [Google Decisions](https://docs.cloud.google.com/gemini/platform/models/capabilities/decisions/developer-guide).
 
 Vertex AI does not support Anthropic's server-side `fallbacks` request parameter. The Claude adapter removes that Anthropic-only model metadata before sending requests.
 
@@ -290,7 +300,7 @@ pi remove /path/to/pi-anthropic-vertex-enterprise-agent-platform
 pi install npm:@nilskluewer/pi-gcp-agent-platform
 ```
 
-`pi-vertex-gemini-search` is a separate optional web-search extension and is not part of this model package.
+For web tools use `pi-web-search-research-llm-gcp` (`/search-setup`, Google Cloud or Developer API). With both packages loaded, select **Google Cloud → Authentication → Use /gcp-setup** in web search settings to reuse this package’s ADC, service account or impersonation credentials. Review the project and location before saving. Changing either requires reselecting the target in `/search-setup`; search models stay independent. Standalone search still works without this package. For images and decisions with an AI Studio key instead of Vertex, use the separate `@nilskluewer/pi-gemini-developer-api` (`/gemini-setup`, no regional pinning). Neither is required here.
 
 ## Patch notes
 

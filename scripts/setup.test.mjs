@@ -26,12 +26,30 @@ try {
   } = await import("../extensions/gcp-agent-platform/index.ts");
   const { createVertexClientOpts } = await import("../extensions/gcp-agent-platform/anthropic.ts");
   const commands = new Map();
-  extension({ registerCommand: (name, command) => commands.set(name, command), registerProvider() {}, on() {} });
+  const events = new Map();
+  const providers = [];
+  extension({
+    events: { on: (name, handler) => events.set(name, handler) },
+    registerCommand: (name, command) => commands.set(name, command),
+    registerProvider: name => providers.push(name),
+    getActiveTools: () => ["read"],
+    on: (name, handler) => events.set(name, handler),
+  });
+  await events.get("session_start")({}, { ui: { setStatus: () => assert.fail("unexpected GCP status") } });
+  const connection = () => {
+    let result;
+    events.get("nilskluewer:gcp-search:v1")(value => { result = value; });
+    return result;
+  };
+  assert.equal(connection(), null);
+  assert.deepEqual(providers, []);
+  assert.equal(process.env.GOOGLE_APPLICATION_CREDENTIALS, undefined);
+  assert.equal(process.env.VERTEX_REGION, undefined);
   const readConfig = () => JSON.parse(readFileSync(configPath, "utf8"));
-  const AUTH = "Vertex AI authentication method";
+  const AUTH = "Google Cloud authentication method";
   const PROJECT = "Google Cloud project ID";
-  const LOCATION = "Vertex AI location (eu, global, us, ...)";
-  const MENU = "Google Cloud setup — select a setting to change it";
+  const LOCATION = "Google Cloud location (eu, global, us, ...)";
+  const MENU = "Google Cloud setup · Codemode: Off";
 
   // Answers dialogs from a script of [title prefix, answer] steps. Select answers match an
   // option by prefix; undefined means Escape. Fails on any unexpected dialog.
@@ -71,21 +89,27 @@ try {
     ["gcp-setup", "setup-gemini-vertexai", "setup-vertexai", "gcp-cache", "vertex-cache"],
   );
 
-  // First setup: Escape at any step saves nothing.
-  const firstSteps = [
-    [AUTH, "service-account"],
-    [PROJECT, "  first-project  "],
-    [LOCATION, ""],
-    ["Service Account JSON key file path", keyPath],
-  ];
-  for (let i = 0; i < firstSteps.length; i++) {
-    const { notices } = await run("gcp-setup", [...firstSteps.slice(0, i), [firstSteps[i][0], undefined]]);
-    assert.ok(!existsSync(configPath), `Escape at ${firstSteps[i][0]} must not save`);
+  // Fresh installs open the menu directly and do not require credentials.
+  for (const steps of [[[MENU, undefined]], [[MENU, "Project"], [PROJECT, undefined], [MENU, "Done"]]]) {
+    const { notices } = await run("gcp-setup", steps);
+    assert.ok(!existsSync(configPath));
     assert.deepEqual(notices, []);
   }
-  await run("gcp-setup", [...firstSteps, [MENU, "Done"]]);
+  await run("gcp-setup", [
+    [MENU, "Authentication"], [AUTH, "service-account"],
+    ["Service Account JSON key file path", keyPath],
+    [MENU, "Project"], [PROJECT, "  first-project  "],
+    [MENU, "Location"], [LOCATION, ""], [MENU, "Done"],
+  ]);
   let saved = readConfig();
   assert.equal(saved.project, "first-project");
+  const managed = connection();
+  assert.equal(managed.project, "first-project");
+  assert.equal(managed.location, "eu");
+  assert.equal(managed.authMode, "service-account");
+  assert.equal(process.env.VERTEX_REGION, undefined);
+  await assert.rejects(managed.request("https://aiplatform.googleapis.com/v1beta1/publishers/google/models", {}), /endpoint/);
+  assert.ok(providers.includes("anthropic-vertex"));
   assert.equal(saved.location, "eu");
   assert.equal(saved.authMode, "service-account");
 
@@ -97,6 +121,8 @@ try {
       "Project         first-project",
       "Location        eu",
       `Authentication  Service Account key (${keyPath})`,
+      "Image generation Off",
+      "Decision models Off",
       "Claude cache    5m",
       "Gemini cache    300s",
       "Tracking ID     not set",
@@ -117,6 +143,7 @@ try {
   await run("gcp-setup", [[MENU, "Project"], [PROJECT, " replacement-project "], [MENU, "Done"]]);
   saved = readConfig();
   assert.deepEqual(saved, { ...JSON.parse(beforeView), project: "replacement-project" });
+  await assert.rejects(managed.request("https://aiplatform.eu.rep.googleapis.com/v1beta1/publishers/google/models", {}), /settings changed/);
 
   // The current choice is listed first, so Enter keeps it.
   const { dialogs: authDialogs } = await run("gcp-setup", [
