@@ -111,7 +111,7 @@ export function registerAnthropicVertexProvider(
 
   if (!project) {
     console.warn(
-      "[pi-gcp-agent-platform] Anthropic Vertex disabled: configure Google Cloud project first",
+      "[pi-gcp-agent-platform] Claude on Google Cloud disabled: configure Google Cloud project first",
     );
     return;
   }

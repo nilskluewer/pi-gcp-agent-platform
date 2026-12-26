@@ -44,7 +44,8 @@ import {
   registerAnthropicVertexProvider,
   type AnthropicCacheTtl,
 } from "./anthropic.ts";
-import { registerVertexImagesProvider } from "./images.ts";
+import { vertexAccess, searchConnection } from "./images.ts";
+import { capabilities } from "./capabilities.ts";
 import { promptChoice, promptText, type Choice } from "./prompts.ts";
 
 export type { AnthropicCacheTtl } from "./anthropic.ts";
@@ -135,15 +136,31 @@ let currentConfig: ResolvedVertexConfig = resolveConfig(
   INITIAL_ENV,
 );
 applyEnvironment(currentConfig);
+let extraModels: ReturnType<typeof capabilities>;
 
 export default function (pi: ExtensionAPI) {
+  extraModels = capabilities(pi, "vertex", join(getAgentDir(), "google-vertex-capabilities.json"));
   registerSetupCommand(pi);
   registerCacheCommand(pi);
   registerAllVertexProviders(pi, currentConfig);
 
-  pi.on("session_start", async (_event, ctx) => {
-    updateStatus(ctx, currentConfig);
+  // Resolve on demand so either extension can load first. No tokens on the event bus.
+  let connection: ReturnType<typeof searchConnection> | undefined;
+  let previous: ResolvedVertexConfig | undefined;
+  pi.events.on("nilskluewer:gcp-search:v1", reply => {
+    if (typeof reply !== "function") return;
+    const config = currentConfig;
+    if (!config.project) return reply(null);
+    if (previous !== config) {
+      connection = searchConnection(config.project, config.location, config.authMode,
+        () => resolveStrictCredentials(config).credentials, () => config === currentConfig);
+      previous = config;
+    }
+    reply(connection);
   });
+
+  pi.on("session_start", async (_event, ctx) => updateStatus(ctx, currentConfig));
+  pi.on("model_select", async (event, ctx) => updateStatus(ctx, currentConfig, event.model.provider));
 }
 
 export function expandPath(filePath: string): string {
@@ -173,7 +190,7 @@ export function normalizeBillingLabels(
       !BILLING_LABEL_VALUE_PATTERN.test(value)
     ) {
       console.warn(
-        `[pi-gcp-agent-platform] ignoring invalid Vertex billing label "${rawKey}"`,
+        `[pi-gcp-agent-platform] ignoring invalid Google Cloud billing label "${rawKey}"`,
       );
       continue;
     }
@@ -198,7 +215,7 @@ export function normalizeObservabilityLabels(
       Buffer.byteLength(value, "utf8") > MAX_OBSERVABILITY_VALUE_BYTES
     ) {
       console.warn(
-        `[pi-gcp-agent-platform] ignoring invalid Vertex observability label "${rawKey}"`,
+        `[pi-gcp-agent-platform] ignoring invalid Google Cloud observability label "${rawKey}"`,
       );
       continue;
     }
@@ -283,9 +300,15 @@ function writeSecureFile(filePath: string, content: string): void {
 }
 
 function updateStatus(
-  ctx: { ui: { setStatus(key: string, text: string | undefined): void } },
+  ctx: { model?: { provider: string }; ui: { setStatus(key: string, text: string | undefined): void } },
   config: ResolvedVertexConfig,
+  provider = ctx.model?.provider,
 ): void {
+  if (!config.project) return;
+  if (provider !== "google-vertex" && provider !== "anthropic-vertex") {
+    ctx.ui.setStatus(EXTENSION_ID, undefined);
+    return;
+  }
   const authBadge =
     config.authMode === "impersonation"
       ? "impersonated"
@@ -298,7 +321,7 @@ function updateStatus(
       : "off";
   ctx.ui.setStatus(
     EXTENSION_ID,
-    `☁️ Google Cloud Vertex ${config.project ? config.project : "unconfigured"}/${config.location} (${authBadge}, cache: C=${config.anthropicCacheTtl} G=${geminiCacheLabel})`,
+    `☁️ Google Cloud ${config.project}/${config.location} (${authBadge}, cache: ${provider === "google-vertex" ? geminiCacheLabel : config.anthropicCacheTtl})`,
   );
 }
 
@@ -335,7 +358,7 @@ export function resolveConfig(
   } else if (saved.impersonateServiceAccount) {
     authMode = "impersonation";
   } else if (
-    env?.GOOGLE_APPLICATION_CREDENTIALS ||
+    (env?.GOOGLE_APPLICATION_CREDENTIALS && env.GOOGLE_APPLICATION_CREDENTIALS !== resolveDefaultAdcPath()) ||
     saved.serviceAccountKeyPath
   ) {
     authMode = "service-account";
@@ -496,6 +519,10 @@ function writeImpersonatedAdcFile(
 export function resolveStrictCredentialsFile(
   config: ResolvedVertexConfig = currentConfig,
 ): string {
+  return resolveStrictCredentials(config).path;
+}
+
+function resolveStrictCredentials(config: ResolvedVertexConfig) {
   if (config.authMode === "adc") {
     const adcPath = resolveDefaultAdcPath();
     if (!existsSync(adcPath)) {
@@ -519,7 +546,7 @@ export function resolveStrictCredentialsFile(
         `ADC authentication mode requires type="authorized_user" in ${adcPath}, but found type="${String(parsed.type)}". Refusing to fall back to another credential type.`,
       );
     }
-    return adcPath;
+    return { path: adcPath, credentials: parsed };
   }
 
   if (config.authMode === "service-account") {
@@ -554,7 +581,7 @@ export function resolveStrictCredentialsFile(
         `Service Account authentication mode requires type="service_account" with client_email and private_key in ${keyPath}, but found type="${String(parsed.type)}".`,
       );
     }
-    return keyPath;
+    return { path: keyPath, credentials: parsed };
   }
 
   // config.authMode === "impersonation"
@@ -591,18 +618,19 @@ export function resolveStrictCredentialsFile(
       `Impersonation credential file ${impersonatedPath} does not match target ${target}.`,
     );
   }
-  return impersonatedPath;
+  return { path: impersonatedPath, credentials: parsed };
 }
 
 export function applyEnvironment(config: ResolvedVertexConfig): void {
-  if (config.project) {
-    process.env.GOOGLE_CLOUD_PROJECT = config.project;
-    process.env.ANTHROPIC_VERTEX_PROJECT_ID = config.project;
-    process.env.GCLOUD_PROJECT = config.project;
-  }
+  // An installed but inactive provider must not alter other extensions' credentials.
+  if (!config.project) return;
+  process.env.GOOGLE_CLOUD_PROJECT = config.project;
+  process.env.ANTHROPIC_VERTEX_PROJECT_ID = config.project;
+  process.env.GCLOUD_PROJECT = config.project;
   process.env.GOOGLE_CLOUD_LOCATION = config.location;
   process.env.CLOUD_ML_REGION = config.location;
-  process.env.VERTEX_REGION = config.location;
+  // VERTEX_REGION and VERTEX_IMPERSONATE_SERVICE_ACCOUNT also configure standalone search.
+  // Read them as fallbacks but never change another extension's target or identity.
 
   // Never mutate global process.env.PI_CACHE_RETENTION; anthropic-vertex sets
   // cacheRetention and promptCache directly on its own models and requests.
@@ -613,24 +641,11 @@ export function applyEnvironment(config: ResolvedVertexConfig): void {
   }
 
   // Strictly bind GOOGLE_APPLICATION_CREDENTIALS to the selected mode so no
-  // ambient shell variable can leak across modes. Restore VERTEX_IMPERSONATE_SERVICE_ACCOUNT
-  // to its initial shell value unless impersonation mode is explicitly selected.
+  // ambient shell variable can leak across modes.
   if (config.authMode === "adc") {
-    if (INITIAL_ENV.VERTEX_IMPERSONATE_SERVICE_ACCOUNT !== undefined) {
-      process.env.VERTEX_IMPERSONATE_SERVICE_ACCOUNT =
-        INITIAL_ENV.VERTEX_IMPERSONATE_SERVICE_ACCOUNT;
-    } else {
-      delete process.env.VERTEX_IMPERSONATE_SERVICE_ACCOUNT;
-    }
     rmSync(IMPERSONATED_ADC_FILE, { force: true });
     process.env.GOOGLE_APPLICATION_CREDENTIALS = resolveDefaultAdcPath();
   } else if (config.authMode === "service-account") {
-    if (INITIAL_ENV.VERTEX_IMPERSONATE_SERVICE_ACCOUNT !== undefined) {
-      process.env.VERTEX_IMPERSONATE_SERVICE_ACCOUNT =
-        INITIAL_ENV.VERTEX_IMPERSONATE_SERVICE_ACCOUNT;
-    } else {
-      delete process.env.VERTEX_IMPERSONATE_SERVICE_ACCOUNT;
-    }
     rmSync(IMPERSONATED_ADC_FILE, { force: true });
     process.env.GOOGLE_APPLICATION_CREDENTIALS = config.serviceAccountKeyPath
       ? expandPath(config.serviceAccountKeyPath)
@@ -638,8 +653,6 @@ export function applyEnvironment(config: ResolvedVertexConfig): void {
   } else {
     // impersonation
     if (config.impersonateServiceAccount) {
-      process.env.VERTEX_IMPERSONATE_SERVICE_ACCOUNT =
-        config.impersonateServiceAccount;
       const sourcePath = resolveImpersonationSourcePath(
         config.serviceAccountKeyPath,
       );
@@ -776,6 +789,7 @@ function registerAllVertexProviders(
   pi: ExtensionAPI,
   config: ResolvedVertexConfig,
 ): void {
+  if (!config.project) return;
   const baseUrl = getVertexBaseUrl(config.location);
   const strictResolver = () => resolveStrictCredentialsFile(config);
   const anthropicLabelHeaders = buildAnthropicLabelHeaders(
@@ -800,13 +814,7 @@ function registerAllVertexProviders(
     strictResolver,
     anthropicLabelHeaders,
   );
-  registerVertexImagesProvider(
-    pi,
-    config.project,
-    config.location,
-    baseUrl,
-    strictResolver,
-  );
+  extraModels.sync(vertexAccess(config.project, config.location, () => resolveStrictCredentials(config).credentials));
 }
 
 function readSetupConfig(): VertexSetupConfig {
@@ -902,10 +910,14 @@ function runApplicationDefaultLogin(): void {
   const env = { ...process.env };
   delete env.CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE;
   delete env.GOOGLE_APPLICATION_CREDENTIALS;
-  spawnSync("gcloud", ["auth", "application-default", "login"], {
+  const result = spawnSync("gcloud", ["auth", "application-default", "login"], {
     stdio: "inherit",
     env,
   });
+  if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+    throw new Error("gcloud not found on Pi's PATH. Install the Google Cloud CLI, verify gcloud --version, then restart Pi from that terminal.");
+  }
+  if (result.error || result.status !== 0) throw new Error("Google Cloud login did not complete. Run gcloud auth application-default login in a terminal.");
 }
 
 export function parseSetupArgs(
@@ -1078,7 +1090,7 @@ async function promptLocation(
 ): Promise<string | undefined> {
   const input = await promptText(
     ctx,
-    "Vertex AI location (eu, global, us, ...)",
+    "Google Cloud location (eu, global, us, ...)",
     currentConfig.location,
   );
   return input === undefined ? undefined : input || currentConfig.location;
@@ -1090,7 +1102,7 @@ function promptAuthMode(
 ): Promise<AuthMode | undefined> {
   return promptChoice<AuthMode>(
     ctx,
-    "Vertex AI authentication method",
+    "Google Cloud authentication method",
     [
       { value: "adc", label: "adc (Application Default Credentials)" },
       {
@@ -1202,8 +1214,12 @@ async function offerAdcLogin(ctx: ExtensionCommandContext): Promise<void> {
     "Run `gcloud auth application-default login` now?",
   );
   if (runLogin) {
-    runApplicationDefaultLogin();
-    applyEnvironment(currentConfig);
+    try {
+      runApplicationDefaultLogin();
+      applyEnvironment(currentConfig);
+    } catch (error) {
+      ctx.ui.notify(error instanceof Error ? error.message : "Google Cloud login failed.", "error");
+    }
   }
 }
 
@@ -1222,24 +1238,6 @@ function notifySetup(ctx: ExtensionCommandContext): void {
     ].join("\n"),
     credentials.ok ? "info" : "warning",
   );
-}
-
-/** Asks for what the providers cannot run without. Returns false when cancelled. */
-async function runFirstSetup(
-  pi: ExtensionAPI,
-  ctx: ExtensionCommandContext,
-): Promise<boolean> {
-  const authMode = await promptAuthMode(ctx, undefined);
-  if (!authMode) return false;
-  const project = await promptProject(ctx);
-  if (!project) return false;
-  const location = await promptLocation(ctx);
-  if (!location) return false;
-  const auth = await promptAuthDetails(ctx, authMode);
-  if (!auth) return false;
-  applySetup(pi, ctx, { project, location, ...auth });
-  await offerAdcLogin(ctx);
-  return true;
 }
 
 /** Lists the active setup. Each row opens its editor and saves on submit. */
@@ -1279,6 +1277,7 @@ async function runSetupMenu(
           return authMode ? promptAuthDetails(ctx, authMode) : undefined;
         },
       },
+      ...extraModels.rows(ctx),
       {
         name: "Claude cache",
         value: currentConfig.anthropicCacheTtl,
@@ -1307,9 +1306,9 @@ async function runSetupMenu(
         edit: () => promptTrackingId(ctx),
       },
     ];
-    const labels = rows.map((row) => `${row.name.padEnd(16)}${row.value}`);
+    const labels = rows.map((row) => `${row.name.padEnd(16)}${row.name.length >= 16 ? " " : ""}${row.value}`);
     const selected = await ctx.ui.select(
-      "Google Cloud setup — select a setting to change it",
+      `Google Cloud setup · ${extraModels.codemodeStatus()}`,
       [...labels, "Done"],
     );
     const row = selected === undefined ? undefined : rows[labels.indexOf(selected)];
@@ -1333,10 +1332,8 @@ function registerSetupCommand(pi: ExtensionAPI): void {
         else ctx.ui.notify(usage, "error");
         return;
       }
-      const firstSetup = !currentConfig.project;
-      if (firstSetup && !(await runFirstSetup(pi, ctx))) return;
       const changed = await runSetupMenu(pi, ctx);
-      if (firstSetup || changed) notifySetup(ctx);
+      if (changed && currentConfig.project) notifySetup(ctx);
       return;
     }
 
