@@ -5,7 +5,9 @@ import { vertexHost, type Access } from "./catalog.ts";
 
 type Credentials = () => Record<string, unknown>;
 
-export function vertexAccess(project: string, location: string, credentials: Credentials): Access {
+export type VertexAccess = Extract<Access, { kind: "vertex" }>;
+
+export function vertexAccess(project: string, location: string, credentials: Credentials): VertexAccess {
   let auth: GoogleAuth | undefined;
   let previous: string | undefined;
   return {

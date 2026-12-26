@@ -46,6 +46,7 @@ import {
 } from "./anthropic.ts";
 import { vertexAccess, searchConnection } from "./images.ts";
 import { capabilities } from "./capabilities.ts";
+import { nativeSearch } from "./search/index.ts";
 import { promptChoice, promptText, type Choice } from "./prompts.ts";
 
 export type { AnthropicCacheTtl } from "./anthropic.ts";
@@ -137,9 +138,11 @@ let currentConfig: ResolvedVertexConfig = resolveConfig(
 );
 applyEnvironment(currentConfig);
 let extraModels: ReturnType<typeof capabilities>;
+let webSearch: ReturnType<typeof nativeSearch>;
 
 export default function (pi: ExtensionAPI) {
   extraModels = capabilities(pi, "vertex", join(getAgentDir(), "google-vertex-capabilities.json"));
+  webSearch = nativeSearch(pi, join(getAgentDir(), "google-vertex-search.json"));
   registerSetupCommand(pi);
   registerCacheCommand(pi);
   registerAllVertexProviders(pi, currentConfig);
@@ -159,8 +162,14 @@ export default function (pi: ExtensionAPI) {
     reply(connection);
   });
 
-  pi.on("session_start", async (_event, ctx) => updateStatus(ctx, currentConfig));
-  pi.on("model_select", async (event, ctx) => updateStatus(ctx, currentConfig, event.model.provider));
+  pi.on("session_start", async (_event, ctx) => {
+    webSearch.onModel(ctx.model);
+    updateStatus(ctx, currentConfig);
+  });
+  pi.on("model_select", async (event, ctx) => {
+    webSearch.onModel(event.model);
+    updateStatus(ctx, currentConfig, event.model.provider);
+  });
 }
 
 export function expandPath(filePath: string): string {
@@ -789,7 +798,7 @@ function registerAllVertexProviders(
   pi: ExtensionAPI,
   config: ResolvedVertexConfig,
 ): void {
-  if (!config.project) return;
+  if (!config.project) return webSearch.sync();
   const baseUrl = getVertexBaseUrl(config.location);
   const strictResolver = () => resolveStrictCredentialsFile(config);
   const anthropicLabelHeaders = buildAnthropicLabelHeaders(
@@ -814,7 +823,14 @@ function registerAllVertexProviders(
     strictResolver,
     anthropicLabelHeaders,
   );
-  extraModels.sync(vertexAccess(config.project, config.location, () => resolveStrictCredentials(config).credentials));
+  const access = vertexAccess(config.project, config.location, () => resolveStrictCredentials(config).credentials);
+  webSearch.sync({
+    access,
+    billingLabels: config.billingLabels,
+    geminiHeaders: buildObservabilityHeaders(config.observabilityLabels),
+    claudeHeaders: anthropicLabelHeaders,
+  });
+  extraModels.sync(access);
 }
 
 function readSetupConfig(): VertexSetupConfig {
@@ -1278,6 +1294,7 @@ async function runSetupMenu(
         },
       },
       ...extraModels.rows(ctx),
+      webSearch.row(ctx),
       {
         name: "Claude cache",
         value: currentConfig.anthropicCacheTtl,
@@ -1372,7 +1389,7 @@ function registerSetupCommand(pi: ExtensionAPI): void {
 
   pi.registerCommand("gcp-setup", {
     description:
-      "View or change project, location, auth, caching, and tracking ID",
+      "Configure Google Cloud project, location, auth, models, web search, caching and tracking ID",
     handler,
   });
   for (const alias of ["setup-gemini-vertexai", "setup-vertexai"]) {

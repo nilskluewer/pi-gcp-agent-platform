@@ -1,7 +1,7 @@
 {
   "name": "@nilskluewer/pi-gcp-agent-platform",
-  "version": "1.0.1",
-  "description": "Claude and Gemini on Vertex AI for Pi, with opt-in regional image generation and Gemini Decision classifiers.",
+  "version": "1.1.0",
+  "description": "Claude and Gemini on Vertex AI for Pi, with opt-in native web search, regional image generation and Gemini Decision classifiers.",
   "type": "module",
   "keywords": [
     "pi-package",

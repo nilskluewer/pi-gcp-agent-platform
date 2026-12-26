@@ -41,7 +41,7 @@ test("the reviewed Pi preview and README match the registered /gcp-setup menu", 
   assert.equal(example?.[1], menu, "README setup example differs from the live menu");
   // Bind the manually reviewed pixels to this exact menu, not just the filename.
   const review = createHash("sha256").update(menu).update(readFileSync(preview)).digest("hex");
-  assert.equal(review, "7de739f8bfa53ade6875faec9261a5f17168d99091832edb15657e26245396ca", "Review the screenshot against the menu before updating the digest");
+  assert.equal(review, "98292ba00d534511c1e1f5dd1e65b3f1a2edbd15e828e2cdb7e4c330a12719f9", "Review the screenshot against the menu before updating the digest");
 });
 
 test("npm includes the documented screenshots, Pi preview and current patch notes", () => {
