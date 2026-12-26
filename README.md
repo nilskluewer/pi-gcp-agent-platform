@@ -3,9 +3,9 @@
 [![npm version](https://img.shields.io/npm/v/@nilskluewer/pi-gcp-agent-platform?style=for-the-badge)](https://www.npmjs.com/package/@nilskluewer/pi-gcp-agent-platform)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](https://opensource.org/licenses/MIT)
 
-Use Claude and Gemini chat on Google Cloud Vertex AI. Enable image generation and Gemini Decision classifiers independently in `/gcp-setup`. The package name remains `@nilskluewer/pi-gcp-agent-platform`.
+Use Claude and Gemini chat on Google Cloud Vertex AI. Enable native web search, image generation and Gemini Decision classifiers independently in `/gcp-setup`. The package name remains `@nilskluewer/pi-gcp-agent-platform`.
 
-![Google Cloud setup with Codemode active, image and decision models selected, authentication, cache settings and tracking ID](./assets/gcp-setup.png)
+![Google Cloud setup with Codemode active, image and decision models selected, web search off, authentication, cache settings and tracking ID](./assets/gcp-setup.png)
 
 **Three authentication methods for Claude and Gemini on Vertex AI:**
 
@@ -26,7 +26,7 @@ The extension registers these model providers in Pi:
 - `google-vertex-images` is the optional Pi image provider.
 - `google-vertex-decisions` is the optional Pi classifier provider.
 
-All four use the selected project, location and credentials. Cache settings apply to chat only. The status line appears only for an active Vertex chat model.
+All four and the optional `gcp_web_search` tool use the selected project, location and credentials. Cache settings apply to chat only. The status line appears only for an active Vertex chat model.
 
 ## Gallery
 
@@ -77,7 +77,8 @@ Select Claude in the same session:
 │       ├── images.ts      # strict Vertex credentials for non-chat requests
 │       ├── catalog.ts     # live model discovery and regional endpoints
 │       ├── google-models.ts # image and decision payloads and cost estimates
-│       └── capabilities.ts # opt-in settings, providers and deferred image tool
+│       ├── capabilities.ts # opt-in settings, providers and deferred image tool
+│       └── search/        # Vertex search tool, regional catalogs and provider adapters
 ├── scripts/
 │   ├── setup.test.mjs     # setup and cache command tests
 │   └── smoke.mjs          # package smoke test
@@ -108,6 +109,7 @@ Google Cloud setup · Codemode: Active
   Authentication  Application Default Credentials
   Image generation gemini-3.1-flash-lite-image
   Decision models gemini-decision-2
+  Web search      Off
   Claude cache    5m
   Gemini cache    300s
   Tracking ID     not set
@@ -268,6 +270,24 @@ Use any Gemini model exposed by pi's Google Vertex catalog and available in the 
 /model google-vertex/gemini-4-argon
 ```
 
+### Native web search
+
+Open `/gcp-setup` and select **Web search**. Search starts **Off**. It does not change chat requests or replace other extensions' `web_search` tools.
+
+- **Follow active model** uses the exact ID of a supported `google-vertex` or `anthropic-vertex` chat model. Switching to another provider hides `gcp_web_search`.
+- **Select Gemini model** uses [Google Search grounding](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/grounding/grounding-with-google-search).
+- **Select Claude model** uses [Claude's server-side web search](https://docs.cloud.google.com/gemini/platform/models/partner-models/claude/web-search). **Claude search limit** sets the maximum searches per request. The default is three. Gemini controls its own query count.
+
+A fixed model works independently of the chat model. For example, choose `claude-haiku-5-5` for searches while chatting with Gemini. Confirm the selection to save it immediately. **Test search** asks before sending a public question about RFC 9110. A listed model does not prove access, quota or search support. The test requires an answer with web citations.
+
+**Costs and privacy.** Once enabled, the agent can call `gcp_web_search` without further prompts. Each call sends the tool's question, not the full conversation, in a separate Vertex request. Inference and searches may incur charges. The selected location pins the inference endpoint, not external web processing. Queries can reach third parties outside that location. Leave search off if that is unacceptable.
+
+The tool returns an answer, cited URLs, model, location, token counts when available, and either Gemini's query count or Claude's search request count. These are not invoices. The extension never retries through another model, region or credential. It does not continue a paused Claude turn or present an uncited answer as a successful search.
+
+- Settings in `~/.pi/agent/google-vertex-search.json` are separate for each project and location. **Off** works offline. Run `/reload` in other sessions after changing settings.
+- The picker refreshes the selected location's Vertex publisher catalog. Calls check the listing with a 15-minute cache. If a model is missing, choose a listed model rather than relying on a global fallback.
+- For HTTP 429, check the project's prediction quota for the model and location. For Claude HTTP 400 or 403, also check VPC Service Controls and the `constraints/vertexai.allowedPartnerModelFeatures` organization policy for `publishers/anthropic:web_search`.
+
 ### Images and decisions (Pi 1.11+)
 
 In `/gcp-setup`, select **Image generation** or **Decision models**. Choosing a model enables that capability until you select **Off**. Requests may incur charges; there are no per-request prompts. **Change model** fetches a fresh selection. Press Esc during loading to return without changing the model. The choices in `~/.pi/agent/google-vertex-capabilities.json` are separate for each project and location. Changing either does not copy permissions; switching back restores that pair's settings. Use `/reload` in other running sessions after changes.
@@ -304,7 +324,7 @@ pi remove /path/to/pi-anthropic-vertex-enterprise-agent-platform
 pi install npm:@nilskluewer/pi-gcp-agent-platform
 ```
 
-For web tools use `pi-web-search-research-llm-gcp` (`/search-setup`, Google Cloud or Developer API). With both packages loaded, select **Google Cloud → Authentication → Use /gcp-setup** in web search settings to reuse this package’s ADC, service account or impersonation credentials. Review the project and location before saving. Changing either requires reselecting the target in `/search-setup`; search models stay independent. Standalone search still works without this package. For images and decisions with an AI Studio key instead of Vertex, use the separate `@nilskluewer/pi-gemini-developer-api` (`/gemini-setup`, no regional pinning). Neither is required here.
+For separate `web_search`, `web_research` and `web_fetch` tools use `pi-web-search-research-llm-gcp` (`/search-setup`, Google Cloud or Developer API). With both packages loaded, select **Google Cloud → Authentication → Use /gcp-setup** in web search settings to reuse this package’s ADC, service account or impersonation credentials. Review the project and location before saving. Changing either requires reselecting the target in `/search-setup`; search models stay independent. Standalone search still works without this package. For images and decisions with an AI Studio key instead of Vertex, use the separate `@nilskluewer/pi-gemini-developer-api` (`/gemini-setup`, no regional pinning). Neither is required here.
 
 ## Patch notes
 

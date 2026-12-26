@@ -123,6 +123,7 @@ try {
       `Authentication  Service Account key (${keyPath})`,
       "Image generation Off",
       "Decision models Off",
+      "Web search      Off",
       "Claude cache    5m",
       "Gemini cache    300s",
       "Tracking ID     not set",

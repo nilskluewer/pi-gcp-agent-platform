@@ -1,5 +1,10 @@
 # Patch notes
 
+## 1.1.0
+
+- Added `gcp_web_search` in `/gcp-setup`. Choose a Gemini or Claude search model, or follow the active Vertex chat model. Search starts off for every project and location.
+- Test search with a fixed question before relying on it. Search requests can incur charges and external search processing is not pinned to the inference region.
+
 ## 1.0.1
 
 - Updated the Pi gallery preview and README example to show Codemode status, image generation and Decision models in `/gcp-setup`. No runtime changes.
