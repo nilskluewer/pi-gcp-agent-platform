@@ -8,7 +8,7 @@ export type Access = { headers: () => Promise<Record<string, string>> } & (
 );
 export type Entry = { id: string; name: string; kind: Kind; contextWindow?: number };
 export const developerHost = "https://generativelanguage.googleapis.com";
-const matrixURL = "https://docs.cloud.google.com/gemini/platform/resources/locations?hl=en";
+export const matrixURL = "https://docs.cloud.google.com/gemini/platform/resources/locations?hl=en";
 const validID = /^gemini-[a-z0-9][a-z0-9._-]*$/;
 
 export function vertexHost(location: string) {
@@ -18,15 +18,21 @@ export function vertexHost(location: string) {
   return `https://${location}-aiplatform.googleapis.com`;
 }
 
-export function endpoint(access: Access, entry: Entry) {
-  if (!validID.test(entry.id)) throw new Error("Invalid model ID.");
-  const decision = entry.kind === "classifier";
-  if (access.kind === "developer") return developerHost + (decision ? "/v1beta/decisions" : `/v1beta/models/${entry.id}:generateContent`);
+export function modelBaseUrl(access: Access, entry: Entry) {
+  if (access.kind === "developer") return developerHost;
   const { project, location } = access;
   if (!/^[a-zA-Z0-9][a-zA-Z0-9-]*$/.test(project)) throw new Error("Invalid Google Cloud project ID.");
   const host = vertexHost(location);
   const path = `projects/${project}/locations/${location}`;
-  return decision ? `${host}/v1beta1/${path}/decisions` : `${host}/v1/${path}/publishers/google/models/${entry.id}:generateContent`;
+  return `${host}/${entry.kind === "classifier" ? "v1beta1" : "v1"}/${path}`;
+}
+
+export function endpoint(access: Access, entry: Entry) {
+  if (!validID.test(entry.id)) throw new Error("Invalid model ID.");
+  const decision = entry.kind === "classifier";
+  const base = modelBaseUrl(access, entry);
+  if (access.kind === "developer") return base + (decision ? "/v1beta/decisions" : `/v1beta/models/${entry.id}:generateContent`);
+  return decision ? `${base}/decisions` : `${base}/publishers/google/models/${entry.id}:generateContent`;
 }
 
 export function requestError(status: number, location: string) {

@@ -56,10 +56,12 @@ type ImageReply = {
 export function readImages(access: Access, data: ImageReply, result: AssistantImages) {
   const spec = rates(access, result.model);
   const u = data.usageMetadata;
-  if (u) {
-    const images = u.candidatesTokensDetails?.reduce((sum, d) => sum + (d.modality === "IMAGE" ? d.tokenCount : 0), 0) ?? 0;
+  const images = u?.candidatesTokensDetails?.reduce((sum, d) => sum + (d.modality === "IMAGE" ? d.tokenCount : 0), 0);
+  // Pi requires a numeric cost with usage. Don't price an unknown image token count as text.
+  if (u && images && images > 0) {
     const text = Math.max(0, (u.candidatesTokenCount ?? 0) - images) + (u.thoughtsTokenCount ?? 0);
     result.usage = usage(u.promptTokenCount ?? 0, images + text, spec.input, images * spec.image + text * spec.text);
+    result.usage.imageOutput = images;
   }
   for (const part of data.candidates?.[0]?.content?.parts ?? []) {
     if (part.thought) continue;
@@ -72,6 +74,19 @@ export function readImages(access: Access, data: ImageReply, result: AssistantIm
 export function decisionRequest(entry: Entry, context: ClassifierContext) {
   const entries = Object.entries(context.questions);
   if (!entries.length || entries.length > 1000) throw new Error("The Decisions API requires 1–1,000 questions.");
+  for (const [id, q] of entries) {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) throw new Error(`Invalid Decision question ID "${id}". Use 1 to 64 letters, digits, underscores or hyphens.`);
+    if (q.type === "choice") {
+      const keys = Object.keys(q.criteria);
+      if (keys.length < 2 || keys.length > 255) throw new Error(`Question ${id} requires 2 to 255 choices.`);
+      if (keys.some(key => !key || [...key].length > 128 || key.trim() !== key || /[\p{Cc}\p{Zl}\p{Zp}]|[^\S ]/u.test(key))) {
+        throw new Error(`Question ${id} has an invalid choice key. Use 1 to 128 characters without control characters or surrounding spaces.`);
+      }
+    }
+    if (q.type === "score" && (q.criteria.length < 2 || q.criteria.length > 255 || q.criteria.some(s => !s.trim()))) {
+      throw new Error(`Question ${id} requires 2 to 255 non-empty score levels.`);
+    }
+  }
   const questions = Object.fromEntries(entries.map(([id, q]) => [id, q.type === "bool" ? {
     type: "noul", instructions: q.instructions,
     criteria: { true_description: q.criteria.true, false_description: q.criteria.false },

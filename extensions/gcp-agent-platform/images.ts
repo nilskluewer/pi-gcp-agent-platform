@@ -3,17 +3,21 @@
 import { GoogleAuth } from "google-auth-library";
 import { vertexHost, type Access } from "./catalog.ts";
 
-export function vertexAccess(project: string, location: string, resolveCredentialsFile: () => string): Access {
+type Credentials = () => Record<string, unknown>;
+
+export function vertexAccess(project: string, location: string, credentials: Credentials): Access {
   let auth: GoogleAuth | undefined;
-  let previousPath: string | undefined;
+  let previous: string | undefined;
   return {
     kind: "vertex", project, location,
     async headers() {
-      const keyFilename = resolveCredentialsFile();
-      if (!keyFilename) throw new Error("Configure Google Cloud credentials in /gcp-setup.");
-      if (!auth || previousPath !== keyFilename) {
-        auth = new GoogleAuth({ keyFilename, scopes: ["https://www.googleapis.com/auth/cloud-platform"] });
-        previousPath = keyFilename;
+      // ADC login and key rotation can replace credentials without changing the path.
+      // Give GoogleAuth the validated snapshot, not a filename it reads again later.
+      const snapshot = credentials();
+      const serialized = JSON.stringify(snapshot);
+      if (!auth || previous !== serialized) {
+        auth = new GoogleAuth({ credentials: snapshot, scopes: ["https://www.googleapis.com/auth/cloud-platform"] });
+        previous = serialized;
       }
       let token: string | null | undefined;
       try { token = await auth.getAccessToken(); } catch {
@@ -27,7 +31,7 @@ export function vertexAccess(project: string, location: string, resolveCredentia
 
 /** Expose only authenticated catalog, validation and generation requests for this target. */
 export function searchConnection(project: string, location: string, authMode: string,
-  credentials: () => string, isCurrent: () => boolean) {
+  credentials: Credentials, isCurrent: () => boolean) {
   const access = vertexAccess(project, location, credentials);
   return {
     project, location, authMode,

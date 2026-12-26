@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { AssistantImages, ClassifierResult, ClassifierOptions, ImagesOptions } from "@earendil-works/pi-ai";
 import { BorderedLoader, type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { discover, endpoint, requestError, type Access, type Entry, type Kind } from "./catalog.ts";
+import { discover, endpoint, modelBaseUrl, requestError, type Access, type Entry, type Kind } from "./catalog.ts";
 import { decisionRequest, imageRequest, rates, readDecisions, readImages } from "./google-models.ts";
 
 type Selection = Partial<Record<Kind, string>>;
@@ -56,18 +56,20 @@ export function capabilities(pi: ExtensionAPI, backend: Access["kind"], path: st
     return entries;
   }
 
-  async function request(access: Access, entry: Entry, model: string, body: unknown, options?: ImagesOptions | ClassifierOptions) {
+  async function request(access: Access, entry: Entry, model: { id: string; baseUrl: string }, body: unknown, options?: ImagesOptions | ClassifierOptions) {
     const scope = scopeOf(access);
+    // Pi dispatches old model handles through the currently registered provider.
     const check = () => {
       options?.signal?.throwIfAborted();
-      if (current !== access || model !== entry.id || load(path)[scope]?.[entry.kind] !== model) {
+      if (current !== access || model.id !== entry.id || model.baseUrl !== modelBaseUrl(access, entry) ||
+          load(path)[scope]?.[entry.kind] !== model.id) {
         throw new Error("Model disabled or settings changed. Check setup before retrying.");
       }
     };
     check();
     const entries = await catalog(access, entry.kind, false, options?.signal);
     check();
-    if (!entries.some(m => m.id === model)) throw new Error(`${model} not listed for ${labelOf(access)}. No fallback.`);
+    if (!entries.some(m => m.id === model.id)) throw new Error(`${model.id} not listed for ${labelOf(access)}. No fallback.`);
     const headers = await access.headers();
     check(); // Changes while awaiting catalog or OAuth must invalidate stale calls.
     const response = await (options?.fetch ?? fetch)(endpoint(access, entry), {
@@ -132,7 +134,7 @@ export function capabilities(pi: ExtensionAPI, backend: Access["kind"], path: st
       const entry: Entry = metadata ?? { id, kind, name: id };
       const price = rates(access, id);
       const base = {
-        id, name: `${id} · ${labelOf(access)}`, baseUrl: new URL(endpoint(access, entry)).origin,
+        id, name: `${id} · ${labelOf(access)}`, baseUrl: modelBaseUrl(access, entry),
         input: ["text", "image"] as ("text" | "image")[],
         cost: { input: price.input, output: price.image, cacheRead: 0, cacheWrite: 0 },
       };
@@ -145,7 +147,7 @@ export function capabilities(pi: ExtensionAPI, backend: Access["kind"], path: st
           images: { [api]: { async generateImages(model, context, options) {
             const result: AssistantImages = { api, provider, model: id, stopReason: "stop", timestamp: Date.now(), output: [] };
             try {
-              const data = await request(access, entry, model.id, imageRequest(context, options), options);
+              const data = await request(access, entry, model, imageRequest(context, options), options);
               readImages(access, data, result);
             } catch (error) {
               result.stopReason = options?.signal?.aborted ? "aborted" : "error";
@@ -162,7 +164,7 @@ export function capabilities(pi: ExtensionAPI, backend: Access["kind"], path: st
           classifiers: { [api]: { async classify(model, context, options) {
             const result: ClassifierResult = { api, provider, model: id, stopReason: "stop", timestamp: Date.now(), answers: {} };
             try {
-              const data = await request(access, entry, model.id, decisionRequest(entry, context), options);
+              const data = await request(access, entry, model, decisionRequest(entry, context), options);
               readDecisions(access, context, data, result);
             } catch (error) {
               result.stopReason = options?.signal?.aborted ? "aborted" : "error";

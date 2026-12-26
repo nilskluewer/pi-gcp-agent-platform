@@ -153,7 +153,7 @@ export default function (pi: ExtensionAPI) {
     if (!config.project) return reply(null);
     if (previous !== config) {
       connection = searchConnection(config.project, config.location, config.authMode,
-        () => resolveStrictCredentialsFile(config), () => config === currentConfig);
+        () => resolveStrictCredentials(config).credentials, () => config === currentConfig);
       previous = config;
     }
     reply(connection);
@@ -519,6 +519,10 @@ function writeImpersonatedAdcFile(
 export function resolveStrictCredentialsFile(
   config: ResolvedVertexConfig = currentConfig,
 ): string {
+  return resolveStrictCredentials(config).path;
+}
+
+function resolveStrictCredentials(config: ResolvedVertexConfig) {
   if (config.authMode === "adc") {
     const adcPath = resolveDefaultAdcPath();
     if (!existsSync(adcPath)) {
@@ -542,7 +546,7 @@ export function resolveStrictCredentialsFile(
         `ADC authentication mode requires type="authorized_user" in ${adcPath}, but found type="${String(parsed.type)}". Refusing to fall back to another credential type.`,
       );
     }
-    return adcPath;
+    return { path: adcPath, credentials: parsed };
   }
 
   if (config.authMode === "service-account") {
@@ -577,7 +581,7 @@ export function resolveStrictCredentialsFile(
         `Service Account authentication mode requires type="service_account" with client_email and private_key in ${keyPath}, but found type="${String(parsed.type)}".`,
       );
     }
-    return keyPath;
+    return { path: keyPath, credentials: parsed };
   }
 
   // config.authMode === "impersonation"
@@ -614,7 +618,7 @@ export function resolveStrictCredentialsFile(
       `Impersonation credential file ${impersonatedPath} does not match target ${target}.`,
     );
   }
-  return impersonatedPath;
+  return { path: impersonatedPath, credentials: parsed };
 }
 
 export function applyEnvironment(config: ResolvedVertexConfig): void {
@@ -810,7 +814,7 @@ function registerAllVertexProviders(
     strictResolver,
     anthropicLabelHeaders,
   );
-  extraModels.sync(vertexAccess(config.project, config.location, strictResolver));
+  extraModels.sync(vertexAccess(config.project, config.location, () => resolveStrictCredentials(config).credentials));
 }
 
 function readSetupConfig(): VertexSetupConfig {
