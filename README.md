@@ -5,7 +5,7 @@
 
 Use Claude and Gemini chat on Google Cloud Vertex AI. Enable image generation and Gemini Decision classifiers independently in `/gcp-setup`. The package name remains `@nilskluewer/pi-gcp-agent-platform`.
 
-![Google Cloud setup menu with project, location, authentication, cache, and tracking ID settings](./assets/gcp-setup.png)
+![Google Cloud setup with Codemode active, image and decision models selected, authentication, cache settings and tracking ID](./assets/gcp-setup.png)
 
 **Three authentication methods for Claude and Gemini on Vertex AI:**
 
@@ -98,15 +98,19 @@ Select Claude in the same session:
 
 `/gcp-setup` always opens the settings menu. Without a project, providers and the status line stay inactive. Select any row to change it; submitted edits save immediately. Escape cancels the current prompt. The Gemini Developer API for web search does not require this package.
 
-```text
-Google Cloud setup — select a setting to change it
+Example with Codemode active and both optional models enabled:
 
-→ Project         my-project-id
-  Location        eu
-  Authentication  Service Account key (~/.config/gcp-agent/key.json)
+```text
+Google Cloud setup · Codemode: Active
+
+→ Project         demo-project
+  Location        global
+  Authentication  Application Default Credentials
+  Image generation gemini-3.1-flash-lite-image
+  Decision models gemini-decision-2
   Claude cache    5m
   Gemini cache    300s
-  Tracking ID     ctd-7f93b12a0001
+  Tracking ID     not set
   Done
 ```
 

@@ -1,5 +1,9 @@
 # Patch notes
 
+## 1.0.1
+
+- Updated the Pi gallery preview and README example to show Codemode status, image generation and Decision models in `/gcp-setup`. No runtime changes.
+
 ## 1.0.0
 
 - Optional managed authentication for `pi-web-search-research-llm-gcp`: choose **Authentication → Use /gcp-setup** in `/search-setup` to share credentials for an explicitly selected project and location. Standalone search settings are not changed.
