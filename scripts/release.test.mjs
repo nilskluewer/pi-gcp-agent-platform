@@ -14,6 +14,10 @@ test("the reviewed Pi preview and README match the registered /gcp-setup menu", 
   const dir = mkdtempSync(join(tmpdir(), "pi-preview-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   process.env.PI_CODING_AGENT_DIR = dir;
+  process.env.CLOUDSDK_CONFIG = dir;
+  writeFileSync(join(dir, "application_default_credentials.json"), JSON.stringify({
+    type: "authorized_user", client_id: "test", client_secret: "test", refresh_token: "test",
+  }));
   for (const name of Object.keys(process.env)) {
     if (/^(GOOGLE_|VERTEX_|ANTHROPIC_VERTEX_|GCLOUD_|CLOUD_ML_|PI_CACHE_)/.test(name)) delete process.env[name];
   }
